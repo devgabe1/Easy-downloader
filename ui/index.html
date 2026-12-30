@@ -20,6 +20,34 @@
       <input id="url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
              placeholder="https://…" aria-describedby="message" autofocus>
 
+      <div class="clip">
+        <label class="clip-toggle"><input id="clip" type="checkbox" aria-controls="clip-panel"> Baixar só um trecho</label>
+        <div id="clip-panel" hidden>
+          <p id="preview-status" role="status"></p>
+          <div id="player" class="player" hidden>
+            <video id="preview-video" playsinline preload="auto" hidden></video>
+            <audio id="preview-audio" preload="auto"></audio>
+            <div id="timeline" class="timeline">
+              <div id="track" class="track"><i class="chosen"></i><i class="playhead"></i></div>
+              <input id="range-start" type="range" min="0" step="1" aria-label="Início do trecho">
+              <input id="range-end" type="range" min="0" step="1" aria-label="Fim do trecho">
+            </div>
+            <div class="player-actions">
+              <button id="play" type="button">Tocar</button>
+              <button id="play-clip" type="button">Tocar só o trecho</button>
+              <span id="clock"></span>
+              <button id="start-here" class="link" type="button">Começar aqui</button>
+              <button id="end-here" class="link" type="button">Terminar aqui</button>
+            </div>
+          </div>
+          <div class="clip-fields">
+            <label>De <input id="clip-start" type="text" autocomplete="off" placeholder="0:00" aria-describedby="clip-hint message"></label>
+            <label>até <input id="clip-end" type="text" autocomplete="off" placeholder="fim" aria-describedby="clip-hint message"></label>
+            <p id="clip-hint">Minutos e segundos, como 1:30. Vazio vale o começo ou o fim do vídeo.</p>
+          </div>
+        </div>
+      </div>
+
       <div class="actions">
         <fieldset>
           <legend class="sr-only">Formato do arquivo</legend>
@@ -51,5 +79,6 @@
 
   <script src="config.js"></script>
   <script src="app.js"></script>
+  <script src="preview.js"></script>
 </body>
 </html>

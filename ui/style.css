@@ -99,6 +99,91 @@ fieldset { display: flex; flex-wrap: wrap; gap: 0.5rem; border: 0; padding: 0; m
 #submit:disabled { background: #69708f; cursor: progress; }
 button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 3px; }
 
+.clip { margin-top: 1.25rem; }
+.clip-toggle { font-weight: 600; cursor: pointer; }
+.clip-toggle input { width: 1.1rem; height: 1.1rem; margin-right: 0.35rem; accent-color: var(--cobalt); vertical-align: -0.15rem; }
+.clip-toggle input:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 3px; }
+#preview-status:not(:empty) { margin-top: 0.6rem; }
+
+.player { --thumb: 1.1rem; margin-top: 0.8rem; }
+.player video {
+  display: block;
+  width: 100%;
+  max-height: min(18rem, 38vh);
+  border-radius: 4px;
+  background: var(--ink);
+  cursor: pointer;
+}
+/* Os dois controles ficam sobre a mesma linha: só as alças recebem o clique, o resto muda a posição. */
+.timeline { position: relative; height: 2.5rem; margin-top: 0.4rem; cursor: pointer; touch-action: none; }
+.track { position: absolute; inset: 0.95rem calc(var(--thumb) / 2); background: #cdd5e5; pointer-events: none; }
+.track i { position: absolute; }
+.track .chosen { inset: 0 calc(100% - var(--to, 1) * 100%) 0 calc(var(--from, 0) * 100%); background: var(--sun); }
+.track .playhead { inset: -0.35rem auto -0.35rem calc(var(--now, 0) * 100%); width: 3px; margin-left: -1.5px; background: var(--pink); }
+.timeline input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  appearance: none;
+  background: none;
+  pointer-events: none;
+}
+.timeline input::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--thumb);
+  height: 1.9rem;
+  border: 0;
+  border-radius: 4px;
+  background: var(--ink);
+  cursor: ew-resize;
+  pointer-events: auto;
+}
+.timeline input::-moz-range-thumb {
+  width: var(--thumb);
+  height: 1.9rem;
+  border: 0;
+  border-radius: 4px;
+  background: var(--ink);
+  cursor: ew-resize;
+  pointer-events: auto;
+}
+.timeline input:focus-visible { outline: none; }
+.timeline input:focus-visible::-webkit-slider-thumb { outline: 3px solid var(--cobalt); outline-offset: 2px; }
+.timeline input:focus-visible::-moz-range-thumb { outline: 3px solid var(--cobalt); outline-offset: 2px; }
+
+.player-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-top: 0.4rem; }
+#play, #play-clip {
+  padding: 0.4rem 0.9rem;
+  border: 2px solid var(--ink);
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+#play { min-width: 6rem; }
+#play:hover, #play-clip:hover { background: var(--fog); }
+#clock { font-variant-numeric: tabular-nums; margin-right: auto; }
+
+.clip-fields { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 1rem; margin-top: 0.6rem; }
+.clip-fields input {
+  width: 5.5rem;
+  margin-left: 0.35rem;
+  padding: 0.35rem 0.6rem;
+  border: 2px solid #b9c1d8;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.clip-fields input::placeholder { color: #69708f; }
+.clip-fields input:focus { outline: none; border-color: var(--cobalt); box-shadow: 0 0 0 1px var(--cobalt); }
+.clip-fields input[aria-invalid="true"] { border-color: var(--error); }
+#clip-hint { font-size: 0.9375rem; }
+
 .folder {
   display: flex;
   flex-wrap: wrap;
@@ -151,6 +236,7 @@ footer { padding: 1rem 1.25rem 1.25rem; text-align: center; font-size: 0.9375rem
 @media (max-width: 34rem) {
   .actions, #submit { width: 100%; }
   fieldset { width: 100%; }
+  #clock { width: 100%; }
   .choice { flex: 1; text-align: center; }
   .choice span { padding-inline: 0.5rem; }
 }

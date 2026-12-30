@@ -111,17 +111,45 @@ async function setupFolder() {
 if (window.pywebview?.api?.folder) setupFolder();
 else window.addEventListener("pywebviewready", setupFolder, { once: true });
 
+// "90", "1:30" ou "1:02:03" em segundos; null se estiver vazio e NaN se não for um tempo.
+function parseTime(text) {
+  const value = text.trim();
+  if (!value) return null;
+  if (!/^\d{1,5}$|^\d{1,3}:[0-5]?\d$|^\d{1,2}:[0-5]?\d:[0-5]?\d$/.test(value)) return NaN;
+  return value.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+}
+
+function readClip() {
+  if (!$("clip").checked) return {};
+  const start = parseTime($("clip-start").value) ?? 0, end = parseTime($("clip-end").value);
+  const wrong = Number.isNaN(start) ? $("clip-start") : Number.isNaN(end) ? $("clip-end") : null;
+  if (wrong) return { wrong, error: "Escreva o tempo em minutos e segundos, como 1:30." };
+  if (end !== null && end <= start) {
+    return { wrong: $("clip-end"), error: "O fim do trecho precisa vir depois do início." };
+  }
+  return { start, end };
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const url = input.value.trim();
   title.textContent = "";
   save.hidden = true;
-  input.removeAttribute("aria-invalid");
+  for (const field of [input, $("clip-start"), $("clip-end")]) field.removeAttribute("aria-invalid");
   if (!url) {
     resetTape();
     input.setAttribute("aria-invalid", "true");
     say("Cole o link de um vídeo para baixar.", true);
     input.focus();
+    return;
+  }
+
+  const { wrong, error: clipError, ...clip } = readClip();
+  if (wrong) {
+    resetTape();
+    wrong.setAttribute("aria-invalid", "true");
+    say(clipError, true);
+    wrong.focus();
     return;
   }
 
@@ -132,7 +160,7 @@ form.addEventListener("submit", async (event) => {
     const job = await api("/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, format: new FormData(form).get("format") }),
+      body: JSON.stringify({ url, format: new FormData(form).get("format"), ...clip }),
     });
     await waitForJob(job.id);
     say(await deliver(job.id));
