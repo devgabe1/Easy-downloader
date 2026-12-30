@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,6 +32,7 @@ from yt_dlp.networking import Request
 from yt_dlp.networking.exceptions import HTTPError, RequestError
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import DownloadError, YoutubeDLError, download_range_func
+from yt_dlp.version import __version__ as YTDLP_VERSION
 
 SITE_DIR = Path(__file__).resolve().parent.parent / "ui"
 MAX_DURATION_S = 2 * 60 * 60
@@ -62,6 +64,8 @@ YOUTUBE_CLIENTS = [
 # Com a sessão do navegador, clientes que aceitam cookies e devolvem a melhor qualidade.
 YOUTUBE_COOKIE_CLIENTS = ["default", "-visionos", "web_embedded"]
 COOKIES_FILE_NAME = "cookies.txt"
+BLOCK_SIZE = 10 * 1024 * 1024  # o mesmo do yt-dlp para o YouTube
+PLAYERS_KEPT = 4  # cada um ocupa uns 5 MB, e o YouTube alterna entre poucos
 PERMISSION_FILE_NAME = "permissoes.json"
 RETRY_PAUSE_S = 0.4
 
@@ -178,6 +182,43 @@ def data_dir() -> Path:
     """Mesma pasta de dados do programa (desktop/app.py)."""
     local = os.environ.get("LOCALAPPDATA")
     return (Path(local) if local else Path.home() / ".config") / "EasyDownloader"
+
+
+# Preparar o código do player do YouTube leva cerca de 1 s, e ele muda poucas vezes por semana. O yt-dlp
+# sabe guardar o resultado, mas deixa desligado porque nunca apaga os antigos; aqui prune_players() apaga.
+# É uma parte interna, e o programa atualiza o yt-dlp sozinho: se ela mudar, a consulta só fica mais lenta.
+try:
+    from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+    EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+except (ImportError, AttributeError):
+    log.warning("Este yt-dlp não guarda o player do YouTube; a prévia fica mais lenta")
+
+
+def cache_dir() -> Path:
+    """Separada por versão: o que um yt-dlp preparou pode não servir para outro."""
+    return data_dir() / "cache" / YTDLP_VERSION
+
+
+def prune_players() -> None:
+    try:
+        for folder in cache_dir().parent.iterdir():
+            if folder.name != YTDLP_VERSION:
+                shutil.rmtree(folder, ignore_errors=True)
+        players = sorted(cache_dir().glob("challenge-solver/player*"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in players[PLAYERS_KEPT:]:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass  # sem cache ainda, ou em uso por outra janela
+
+
+def warm_up() -> None:
+    """Adianta o que a primeira consulta carregaria do disco. Não acessa a internet."""
+    try:
+        YoutubeDL({"quiet": True, "allowed_extractors": EXTRACTORS}).close()
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        subprocess.run([deno_path(), "eval", "1"], capture_output=True, timeout=30, creationflags=flags)
+    except Exception:
+        log.debug("Não foi possível adiantar a primeira consulta", exc_info=True)
 
 
 def cookie_file() -> Path | None:
@@ -579,11 +620,15 @@ def clip_options(job: Job) -> dict:
     if precise:
         output += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
         output += ["-c:a", "aac", "-b:a", "192k"]
+    source = ["-rw_timeout", "20000000", "-reconnect", "1"]
+    if site_name(job.url) == "YouTube":
+        # Num pedido único o YouTube entrega devagar; em blocos, como o yt-dlp já faz, não.
+        source += ["-request_size", str(BLOCK_SIZE)]
     return {
         "download_ranges": download_range_func(None, [(job.start, job.end or float("inf"))]),
         "force_keyframes_at_cuts": precise,
         "external_downloader_args": {
-            "ffmpeg_i": ["-rw_timeout", "20000000", "-reconnect", "1"],
+            "ffmpeg_i": source,
             "ffmpeg_o": output,
         },
     }
@@ -621,6 +666,7 @@ def ydl_options(job: Job, profile: AccessProfile | None = None) -> dict:
         "no_warnings": True,
         "noprogress": True,
         "socket_timeout": 20,
+        "cachedir": str(cache_dir()),
         "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
         "js_runtimes": {"deno": {"path": deno_path()}},
         "progress_hooks": [on_progress],
@@ -753,7 +799,8 @@ def probe_track(ydl: YoutubeDL, track: dict) -> None:
         ranges.append((middle, min(middle + 4095, size - 1)))
         tail = max(0, size - 65536)
         ranges.append((tail, size - 1))
-    for start, end in dict.fromkeys(ranges):
+
+    def check(start: int, end: int) -> None:
         headers = {**(track.get("http_headers") or {}), "Range": f"bytes={start}-{end}"}
         try:
             with ydl.urlopen(Request(track["url"], headers=headers)) as remote:
@@ -762,10 +809,15 @@ def probe_track(ydl: YoutubeDL, track: dict) -> None:
                 remote.read(16)
         except HTTPError as exc:
             if exc.status == 416 and start > 0 and not exact:
-                continue  # o tamanho era estimado e passou do fim do arquivo: o link está bom
+                return  # o tamanho era estimado e passou do fim do arquivo: o link está bom
             raise DownloadError(f"HTTP Error {exc.status}: preview track unavailable") from exc
         except RequestError as exc:
             raise DownloadError(f"preview track unavailable: {exc}") from exc
+
+    # Ao mesmo tempo: cada pedido abre uma conexão, e um depois do outro somaria as esperas.
+    with ThreadPoolExecutor(len(ranges)) as pool:
+        for result in [pool.submit(check, *span) for span in dict.fromkeys(ranges)]:
+            result.result()
 
 
 def read_media(preview: Preview, track: dict, start: int, end: int | None) -> Response:
@@ -914,6 +966,7 @@ async def lifespan(_: FastAPI):
     with tempfile.TemporaryDirectory(prefix=WORK_DIR_PREFIX, ignore_cleanup_errors=True) as tmp:
         work_dir = Path(tmp)
         remove_leftovers(work_dir.parent)
+        prune_players()
         executor = ThreadPoolExecutor(max_workers=2)
         threading.Thread(target=sweep, daemon=True).start()
         yield

@@ -16,6 +16,7 @@ let slide = null, slideStart = 0; // animação do risco e o tempo do vídeo em 
 let seekTimer = null;
 let loadedLink = "";
 let previewId = "";
+let prepared = { link: "", answer: null };
 let request = 0;
 let stopAt = null; // onde parar ao tocar só o trecho
 let nextSeek = null;
@@ -174,6 +175,7 @@ function unload() {
 
 function failed(reason = "O site não deixou carregar a prévia.") {
   unload();
+  forget();
   tell(`${reason} Você ainda pode escrever os tempos abaixo.`);
 }
 
@@ -191,6 +193,32 @@ function metadata(element) {
   });
 }
 
+function askPreview(link, session) {
+  return api("/api/previews", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: link, ...session }),
+  });
+}
+
+// A consulta começa ao colar o link, mesmo sem recorte: a prévia ou o download a reaproveitam.
+function prepare(link) {
+  if (prepared.link !== link) {
+    const mine = prepared = { link, answer: askPreview(link, {}) };
+    mine.answer.catch(() => { if (prepared === mine) forget(); });
+  }
+  return prepared.answer;
+}
+
+function forget() {
+  prepared = { link: "", answer: null };
+}
+
+// Baixar logo depois de colar espera a consulta em andamento, em vez de fazer outra igual.
+async function preparing(link) {
+  if (prepared.link === link) await prepared.answer.catch(() => {});
+}
+
 async function loadPreview() {
   if (!$("clip").checked) return;
   const link = input.value.trim();
@@ -204,11 +232,7 @@ async function loadPreview() {
   tell("Carregando a prévia…");
   let preview;
   try {
-    preview = await withSession((session) => api("/api/previews", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: link, ...session }),
-    }));
+    preview = await withSession((session) => session.only_session ? askPreview(link, session) : prepare(link));
   } catch (error) {
     if (mine === request) unavailable(error);
     return;
@@ -338,12 +362,18 @@ $("timeline").addEventListener("pointerdown", (event) => {
 
 for (const field of [startField, endField]) field.addEventListener("input", () => { if (media) readFields(); });
 for (const option of form.elements.format) option.addEventListener("change", showFormat);
-input.addEventListener("input", () => {
+input.addEventListener("input", ({ inputType }) => {
   clearTimeout(typing);
-  typing = setTimeout(loadPreview, TYPING_MS);
+  const link = input.value.trim();
+  if (link !== prepared.link) forget();
+  // Um link colado já está inteiro: não há o que esperar.
+  const pasted = inputType === "insertFromPaste";
+  if (pasted && !$("clip").checked && /^https?:\/\/\S+$/.test(link)) prepare(link).catch(() => {});
+  typing = setTimeout(loadPreview, pasted ? 0 : TYPING_MS);
 });
 form.addEventListener("submit", pause);
 document.addEventListener("previewsclosed", ({ detail }) => {
+  if (detail.length) forget();
   if (previewId && detail.includes(previewId)) failed("A prévia foi encerrada porque usava os cookies do navegador.");
 });
 $("clip").addEventListener("change", () => {

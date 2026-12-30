@@ -2,6 +2,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -374,11 +375,12 @@ def test_probe_track_checks_start_middle_and_end_with_track_headers(monkeypatch)
 
     main.probe_track(VDL(), {"url": "https://exemplo.test/v", "http_headers": {"User-Agent": "teste"},
                              "filesize": 10_000_000})
-    assert [request.headers["Range"] for request in requests] == [
+    assert {request.headers["Range"] for request in requests} == {
         f"bytes=0-{main.PREVIEW_CHUNK - 1}",
         "bytes=5000000-5004095",
         "bytes=9934464-9999999",
-    ]
+    }
+    assert len(requests) == 3
     assert all(request.headers["User-Agent"] == "teste" for request in requests)
 
 
@@ -1173,3 +1175,65 @@ def test_probe_accepts_estimated_sizes(media_server, size, works):
         else:
             with pytest.raises(main.DownloadError):
                 REAL_PROBE_TRACK(ydl, track)
+
+
+@pytest.mark.parametrize("url, in_blocks", [
+    (CANONICAL, True), ("https://www.tiktok.com/@a/video/1", False),
+])
+def test_clip_reads_youtube_in_blocks(tmp_path, url, in_blocks):
+    job = main.Job("1", url, "mp4", tmp_path, 1, 3)
+    arguments = main.clip_options(job)["external_downloader_args"]["ffmpeg_i"]
+    assert ("-request_size" in arguments) is in_blocks
+
+
+def test_probe_reports_a_refused_part(monkeypatch):
+    """As partes são conferidas ao mesmo tempo, e a recusa de uma só já reprova o link."""
+    class Remote:
+        status = 206
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def read(self, size=-1):
+            return b""
+
+    class VDL:
+        def urlopen(self, request):
+            remote = Remote()
+            remote.status = 403 if request.headers["Range"].startswith("bytes=5000000-") else 206
+            return remote
+
+    with pytest.raises(main.DownloadError, match="403"):
+        REAL_PROBE_TRACK(VDL(), {"url": "https://exemplo.test/v", "filesize": 10_000_000})
+
+
+def test_keeps_only_recent_players_of_this_version():
+    folder = main.cache_dir() / "challenge-solver"
+    old_version = main.cache_dir().parent / "2020.01.01"
+    for path in (folder, old_version):
+        path.mkdir(parents=True)
+    for index in range(main.PLAYERS_KEPT + 2):
+        (folder / f"player{index}.json").write_text("{}")
+        os.utime(folder / f"player{index}.json", (index, index))
+    main.prune_players()
+    assert {p.name for p in folder.iterdir()} == {f"player{i}.json" for i in range(2, main.PLAYERS_KEPT + 2)}
+    assert not old_version.exists()
+
+
+def test_pruning_without_a_cache_is_harmless():
+    main.prune_players()
+
+
+def test_player_cache_is_on_and_in_the_app_folder(tmp_path):
+    assert main.EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE is True
+    assert main.ydl_options(make_job(tmp_path))["cachedir"].startswith(str(main.data_dir()))
+
+
+def test_opens_even_if_ytdlp_drops_the_player_cache():
+    """O programa atualiza o yt-dlp sozinho: uma mudança interna dele não pode impedir a abertura."""
+    code = ("import sys; sys.modules['yt_dlp.extractor.youtube.jsc._builtin.ejs'] = None\n"
+            "from api import main; assert main.app")
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

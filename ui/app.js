@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const form = $("form"), input = $("url"), submit = $("submit");
 const message = $("message"), title = $("title"), save = $("save"), tape = $("tape");
-const POLL_MS = 700;
+const POLL_MS = 250;
 const MAX_POLL_FAILURES = 5;
 
 const STATUS_TEXT = {
@@ -211,6 +211,7 @@ form.addEventListener("submit", async (event) => {
   say("Procurando o vídeo…");
   try {
     const format = new FormData(form).get("format");
+    await preparing(url);
     const id = await withSession(async (session) => {
       const job = await api("/api/jobs", {
         method: "POST",

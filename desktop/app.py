@@ -196,6 +196,7 @@ class Program:
                 time.sleep(0.05)
             log.info("Pronto na porta %d", port)
             window.load_url(f"http://127.0.0.1:{port}/")
+            threading.Thread(target=main.warm_up, daemon=True).start()
         except Exception:
             log.exception("Falha ao abrir")
             window.load_html(PAGE.format(f"Não foi possível abrir o programa. Detalhes em {DATA_DIR / 'log.txt'}"))
