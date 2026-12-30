@@ -10,7 +10,12 @@ const STATUS_TEXT = {
   converting: () => "Preparando o arquivo…",
 };
 
-class ApiError extends Error {}
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function api(path, options) {
   let response;
@@ -21,7 +26,7 @@ async function api(path, options) {
   }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new ApiError(typeof body.detail === "string" ? body.detail : "O servidor não aceitou o pedido. Confira o link.");
+    throw new ApiError(typeof body.detail === "string" ? body.detail : "O servidor não aceitou o pedido. Confira o link.", response.status);
   }
   return body;
 }

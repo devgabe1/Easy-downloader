@@ -333,6 +333,47 @@ def test_preview_format(monkeypatch, formats, expected):
     assert {kind: track["format_id"] for kind, track in preview.tracks.items()} == expected
 
 
+class CountingYDL(FakeYDL):
+    """Conta quantas vezes o site é consultado."""
+    info = {"id": "1", "title": "Vídeo de teste", "duration": 19, "url": "https://exemplo.test/v"}
+    asked: list
+    expired = False
+    sanitize_info = staticmethod(main.YoutubeDL.sanitize_info)
+
+    def extract_info(self, url, download):
+        self.asked.append(url)
+        return super().extract_info(url, download) if download else dict(self.info)
+
+    def process_ie_result(self, info, download):
+        if self.expired:
+            raise main.DownloadError("HTTP Error 410: Gone")
+        assert info["title"] == "Vídeo de teste"
+        super().extract_info(None, download)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("expired, too_old, queries", [(False, False, 1), (True, False, 2), (False, True, 2)])
+def test_download_reuses_the_preview_query(client, monkeypatch, expired, too_old, queries):
+    monkeypatch.setattr(CountingYDL, "asked", [], raising=False)
+    monkeypatch.setattr(CountingYDL, "expired", expired)
+    monkeypatch.setattr(main, "YoutubeDL", CountingYDL)
+    if too_old:
+        monkeypatch.setattr(main, "PREVIEW_REUSE_S", -1)
+    assert client.post("/api/previews", json={"url": CANONICAL}).status_code == 201
+    job_id = client.post("/api/jobs", json={"url": "https://youtu.be/jNQXAC9IVRw", "format": "mp3"}).json()["id"]
+    assert wait(client, job_id)["status"] == "done"
+    assert len(CountingYDL.asked) == queries
+
+
+def test_video_without_playable_preview(client, monkeypatch):
+    monkeypatch.setattr(main, "open_preview", lambda url: (_ for _ in ()).throw(
+        main.DownloadError("Requested format is not available")))
+    response = client.post("/api/previews", json={"url": CANONICAL})
+    assert response.status_code == 201 and response.json()["tracks"] == []
+
+
 def test_preview_errors(client, monkeypatch):
     assert client.post("/api/previews", json={"url": "https://evil.com/x"}).status_code == 400
 

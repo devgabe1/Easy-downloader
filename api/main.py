@@ -27,7 +27,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.networking import Request
 from yt_dlp.networking.exceptions import HTTPError, RequestError
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
-from yt_dlp.utils import DownloadError, download_range_func
+from yt_dlp.utils import DownloadError, ExtractorError, download_range_func
 
 SITE_DIR = Path(__file__).resolve().parent.parent / "ui"
 MAX_DURATION_S = 2 * 60 * 60
@@ -36,6 +36,7 @@ FILE_TTL_S = 30 * 60
 WORK_DIR_PREFIX = "easy_downloader_"
 STALE_DIR_S = 10 * 60
 MAX_PREVIEWS = 4
+PREVIEW_REUSE_S = 30 * 60  # os links de mídia vencem; depois disso, consulta de novo
 PREVIEW_CHUNK = 1024 * 1024
 CLIP_PROGRESS_FILE = "progresso.txt"
 
@@ -192,6 +193,9 @@ class Preview:
 
     ydl: YoutubeDL
     tracks: dict[str, dict]  # "video" e, quando vem separado, "audio"
+    url: str = ""
+    info: dict = field(default_factory=dict)
+    created_at: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -361,22 +365,40 @@ def ydl_options(job: Job, attempt: int = 0) -> dict:
     return options
 
 
+def known_info(url: str) -> dict | None:
+    """O que a prévia já consultou desse vídeo, para não perguntar de novo ao site."""
+    with previews_lock:
+        for preview in reversed(previews.values()):
+            if preview.url == url and time.monotonic() - preview.created_at < PREVIEW_REUSE_S:
+                # Uma cópia sem as escolhas da prévia: o formato do download é escolhido de novo.
+                return YoutubeDL.sanitize_info(preview.info, remove_private_keys=True)
+    return None
+
+
 def download(job: Job) -> None:
     """Baixa o vídeo; se o site recusar a transferência, tenta de novo com links novos."""
     # Ao baixar só um trecho, o yt-dlp ignora a opção "ffmpeg_location" e só olha esta variável.
     FFmpegPostProcessor._ffmpeg_location.set(imageio_ffmpeg.get_ffmpeg_exe())
-    for attempt in range(len(YOUTUBE_CLIENTS)):
+    known = known_info(job.url)
+    attempts = [(0, known)] if known else []
+    attempts += [(n, None) for n in range(len(YOUTUBE_CLIENTS))]
+    for attempt, info in attempts:
         shutil.rmtree(job.folder, ignore_errors=True)
         job.folder.mkdir()
         job.status = "downloading"
         try:
             with YoutubeDL(ydl_options(job, attempt)) as ydl:
-                ydl.extract_info(job.url, download=True)
+                if info:
+                    ydl.process_ie_result(info, download=True)
+                else:
+                    ydl.extract_info(job.url, download=True)
             return
-        except DownloadError as exc:
+        except (DownloadError, ExtractorError) as exc:
             text = str(exc).lower()
             # Num trecho, quem acessa o site é o ffmpeg, e a recusa aparece só como código de saída.
             retry = any(t in text for t in ("http error 403", "format is not available", "ffmpeg exited"))
+            if info and "http error" in text:
+                retry = True
             if not retry or attempt == len(YOUTUBE_CLIENTS) - 1:
                 raise
             log.warning("Job %s: tentativa %d recusada, tentando de novo", job.id, attempt + 1)
@@ -398,7 +420,7 @@ def open_preview(url: str) -> tuple[Preview, dict]:
             if not formats:
                 raise UserError("Esse post não tem vídeo.")
             tracks = {"audio" if f.get("vcodec") == "none" else "video": f for f in formats}
-            return Preview(ydl, tracks), info
+            return Preview(ydl, tracks, url, info), info
         except DownloadError as exc:
             ydl.close()
             if "format is not available" not in str(exc).lower() or attempt == len(YOUTUBE_CLIENTS) - 1:
@@ -578,6 +600,9 @@ def create_preview(request: PreviewRequest) -> dict:
         raise HTTPException(400, str(exc))
     except DownloadError as exc:
         log.warning("Prévia: %s", exc)
+        if "format is not available" in str(exc).lower():
+            # O vídeo existe e pode ser baixado; só não há versão que o navegador toque.
+            return {"id": "", "duration": None, "tracks": []}
         raise HTTPException(502, friendly_error(str(exc), url))
     preview_id = uuid.uuid4().hex
     with previews_lock:

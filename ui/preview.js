@@ -176,6 +176,13 @@ function failed(reason = "O site não deixou carregar a prévia.") {
   tell(`${reason} Você ainda pode escrever os tempos abaixo.`);
 }
 
+// Se nem a consulta deu certo, escrever os tempos não adianta: o download faria a mesma consulta.
+function unavailable(error) {
+  unload();
+  const refused = error instanceof ApiError && error.status === 502;
+  tell(refused ? `${error.message} Por enquanto, o download deste vídeo também não funciona.` : error.message);
+}
+
 function metadata(element) {
   return new Promise((resolve, reject) => {
     element.addEventListener("loadedmetadata", resolve, { once: true });
@@ -194,13 +201,20 @@ async function loadPreview() {
   loadedLink = link;
   const mine = request;
   tell("Carregando a prévia…");
+  let preview;
   try {
-    const preview = await api("/api/previews", {
+    preview = await api("/api/previews", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: link }),
     });
-    if (mine !== request) return;
+  } catch (error) {
+    if (mine === request) unavailable(error);
+    return;
+  }
+  if (mine !== request) return;
+  if (!preview.tracks.length) return failed("Este vídeo não tem uma versão que toque aqui.");
+  try {
     const hasVideo = preview.tracks.includes("video"), hasAudio = preview.tracks.includes("audio");
     const main = hasVideo ? video : audio;
     const ready = metadata(main);
