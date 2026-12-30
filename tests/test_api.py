@@ -163,7 +163,7 @@ def test_refuses_long_and_live(client, monkeypatch, info, message):
     assert client.get(f"/api/jobs/{job_id}/file").status_code == 409
 
 
-@pytest.mark.parametrize("seconds, label", [(5, "0m05s"), (65, "1m05s"), (3723, "1h02m03s")])
+@pytest.mark.parametrize("seconds, label", [(5, "0m05s"), (65, "1m05s"), (3723, "1h02m03s"), (65.5, "1m05,5s"), (59.97, "1m00s")])
 def test_time_label(seconds, label):
     assert main.time_label(seconds) == label
 
@@ -246,7 +246,7 @@ def media_duration(path):
 
 
 @pytest.mark.parametrize("fmt, start, end, expected", [
-    ("mp4", 5, 8, 3), ("mp3", 5, 8, 3), ("mp4", 0, 4, 4), ("mp3", 15, None, 5), ("mp4", 18, 60, 2),
+    ("mp4", 5, 8, 3), ("mp3", 5, 8, 3), ("mp4", 0, 4, 4), ("mp3", 15, None, 5), ("mp4", 18, 60, 2), ("mp4", 5.3, 7.8, 2.5),
 ])
 def test_cuts_the_requested_range(client, monkeypatch, media_server, fmt, start, end, expected):
     class LocalYDL(main.YoutubeDL):

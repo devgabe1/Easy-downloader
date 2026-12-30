@@ -10,7 +10,8 @@ Os arquivos vão para a pasta Downloads; em "Trocar pasta", dá para escolher ou
 que é o que resolve a maioria das falhas. O registro de erros fica em `%LOCALAPPDATA%\EasyDownloader\log.txt`.
 
 Para baixar só uma parte do vídeo ou do áudio, marque "Baixar só um trecho". A prévia toca o vídeo (ou só o som, no MP3)
-direto do site, em qualidade baixa: arraste as alças, use "Começar aqui" e "Terminar aqui" ou escreva os tempos (`1:30`, `1:02:03`).
+direto do site, em qualidade baixa: arraste as alças ou escreva os tempos (`1:30`, `1:30,5`, `1:02:03`).
+O volume da prévia não muda o do arquivo.
 Se a prévia não carregar, os tempos escritos funcionam do mesmo jeito. Só o trecho é baixado, não o vídeo inteiro. No MP4, ele é recodificado para o corte cair no segundo exato.
 
 Para rodar pelo código, com Python 3.11+, abra `iniciar.bat` e acesse http://localhost:8000.

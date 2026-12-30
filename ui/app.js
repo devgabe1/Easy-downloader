@@ -111,11 +111,11 @@ async function setupFolder() {
 if (window.pywebview?.api?.folder) setupFolder();
 else window.addEventListener("pywebviewready", setupFolder, { once: true });
 
-// "90", "1:30" ou "1:02:03" em segundos; null se estiver vazio e NaN se não for um tempo.
+// "90", "1:30", "1:30,5" ou "1:02:03" em segundos; null se estiver vazio e NaN se não for um tempo.
 function parseTime(text) {
-  const value = text.trim();
+  const value = text.trim().replace(",", ".");
   if (!value) return null;
-  if (!/^\d{1,5}$|^\d{1,3}:[0-5]?\d$|^\d{1,2}:[0-5]?\d:[0-5]?\d$/.test(value)) return NaN;
+  if (!/^(\d{1,5}|\d{1,3}:[0-5]?\d|\d{1,2}:[0-5]?\d:[0-5]?\d)(\.\d+)?$/.test(value)) return NaN;
   return value.split(":").reduce((total, part) => total * 60 + Number(part), 0);
 }
 

@@ -115,11 +115,22 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outlin
   cursor: pointer;
 }
 /* Os dois controles ficam sobre a mesma linha: só as alças recebem o clique, o resto muda a posição. */
-.timeline { position: relative; height: 2.5rem; margin-top: 0.4rem; cursor: pointer; touch-action: none; }
+.timeline { position: relative; height: 2.5rem; margin-top: 0.4rem; cursor: pointer; touch-action: none; overflow: clip; overflow-clip-margin: 6px; }
 .track { position: absolute; inset: 0.95rem calc(var(--thumb) / 2); background: #cdd5e5; pointer-events: none; }
 .track i { position: absolute; }
-.track .chosen { inset: 0 calc(100% - var(--to, 1) * 100%) 0 calc(var(--from, 0) * 100%); background: var(--sun); }
-.track .playhead { inset: -0.35rem auto -0.35rem calc(var(--now, 0) * 100%); width: 3px; margin-left: -1.5px; background: var(--pink); }
+.track .chosen { inset: 0; background: var(--sun); transform-origin: left; will-change: transform; }
+/* Risco e alças ocupam a linha toda e deslizam só por transform, sem refazer o layout. */
+.track .handle { inset: -0.475rem 0; will-change: transform; }
+.handle::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 calc(var(--thumb) / -2);
+  width: var(--thumb);
+  border-radius: 4px;
+  background: var(--ink);
+}
+.track .playhead { inset: -0.35rem 0; will-change: transform; }
+.playhead::before { content: ""; position: absolute; inset: 0 auto 0 -1.5px; width: 3px; background: var(--pink); }
 .timeline input {
   position: absolute;
   inset: 0;
@@ -130,13 +141,14 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outlin
   background: none;
   pointer-events: none;
 }
+/* As alças de verdade recebem o mouse e o teclado, mas quem aparece são as desenhadas acima. */
 .timeline input::-webkit-slider-thumb {
   appearance: none;
   width: var(--thumb);
   height: 1.9rem;
   border: 0;
   border-radius: 4px;
-  background: var(--ink);
+  background: transparent;
   cursor: ew-resize;
   pointer-events: auto;
 }
@@ -145,13 +157,13 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outlin
   height: 1.9rem;
   border: 0;
   border-radius: 4px;
-  background: var(--ink);
+  background: transparent;
   cursor: ew-resize;
   pointer-events: auto;
 }
 .timeline input:focus-visible { outline: none; }
-.timeline input:focus-visible::-webkit-slider-thumb { outline: 3px solid var(--cobalt); outline-offset: 2px; }
-.timeline input:focus-visible::-moz-range-thumb { outline: 3px solid var(--cobalt); outline-offset: 2px; }
+.timeline:has(#range-start:focus-visible) #handle-start::before,
+.timeline:has(#range-end:focus-visible) #handle-end::before { outline: 3px solid var(--cobalt); outline-offset: 2px; }
 
 .player-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-top: 0.4rem; }
 #play, #play-clip {
@@ -164,9 +176,21 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outlin
   font-weight: 600;
   cursor: pointer;
 }
-#play { min-width: 6rem; }
-#play:hover, #play-clip:hover { background: var(--fog); }
-#clock { font-variant-numeric: tabular-nums; margin-right: auto; }
+#play { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; padding: 0; border-radius: 50%; background: var(--ink); color: #fff; }
+#play svg { width: 1.4rem; fill: currentColor; }
+#play:not(.playing) .icon-pause, #play.playing .icon-play { display: none; }
+#play:hover { background: var(--cobalt); border-color: var(--cobalt); }
+#play-clip:hover { background: var(--fog); }
+#clock { font-variant-numeric: tabular-nums; }
+
+.volume { display: flex; align-items: center; gap: 0.35rem; margin-left: auto; }
+.volume input { width: 6rem; accent-color: var(--ink); cursor: pointer; }
+.volume input:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 3px; }
+#mute { display: grid; place-items: center; width: 2.25rem; height: 2.25rem; padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; cursor: pointer; }
+#mute:hover { background: var(--fog); }
+#mute svg { width: 1.5rem; fill: currentColor; }
+#mute .wave, #mute .cross { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+#mute:not(.muted) .cross, #mute.muted .wave, #mute.low .loud { display: none; }
 
 .clip-fields { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 1rem; margin-top: 0.6rem; }
 .clip-fields input {
@@ -236,7 +260,6 @@ footer { padding: 1rem 1.25rem 1.25rem; text-align: center; font-size: 0.9375rem
 @media (max-width: 34rem) {
   .actions, #submit { width: 100%; }
   fieldset { width: 100%; }
-  #clock { width: 100%; }
   .choice { flex: 1; text-align: center; }
   .choice span { padding-inline: 0.5rem; }
 }

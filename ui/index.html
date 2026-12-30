@@ -28,16 +28,22 @@
             <video id="preview-video" playsinline preload="auto" hidden></video>
             <audio id="preview-audio" preload="auto"></audio>
             <div id="timeline" class="timeline">
-              <div id="track" class="track"><i class="chosen"></i><i class="playhead"></i></div>
-              <input id="range-start" type="range" min="0" step="1" aria-label="Início do trecho">
-              <input id="range-end" type="range" min="0" step="1" aria-label="Fim do trecho">
+              <div id="track" class="track"><i id="chosen" class="chosen"></i><i id="playhead" class="playhead"></i><i id="handle-start" class="handle"></i><i id="handle-end" class="handle"></i></div>
+              <input id="range-start" type="range" min="0" step="any" aria-label="Início do trecho">
+              <input id="range-end" type="range" min="0" step="any" aria-label="Fim do trecho">
             </div>
             <div class="player-actions">
-              <button id="play" type="button">Tocar</button>
+              <button id="play" type="button" aria-label="Tocar">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path class="icon-play" d="M7 4v16l13-8z"/><path class="icon-pause" d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>
+              </button>
               <button id="play-clip" type="button">Tocar só o trecho</button>
               <span id="clock"></span>
-              <button id="start-here" class="link" type="button">Começar aqui</button>
-              <button id="end-here" class="link" type="button">Terminar aqui</button>
+              <div class="volume" title="Volume só da prévia; não muda o arquivo baixado">
+                <button id="mute" type="button" aria-label="Silenciar a prévia">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9z"/><path class="wave" d="M15 8.5a5 5 0 0 1 0 7"/><path class="wave loud" d="M17.5 5.5a9 9 0 0 1 0 13"/><path class="cross" d="M16 9.5l5 5M21 9.5l-5 5"/></svg>
+                </button>
+                <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume da prévia">
+              </div>
             </div>
           </div>
           <div class="clip-fields">

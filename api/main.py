@@ -135,11 +135,13 @@ def normalize_url(raw: str) -> str:
     return url
 
 
-def time_label(seconds: int) -> str:
-    """Tempo que pode ir no nome do arquivo: 65 -> '1m05s', 3723 -> '1h02m03s'."""
-    minutes, secs = divmod(seconds, 60)
+def time_label(seconds: float) -> str:
+    """Tempo que pode ir no nome do arquivo: 65 -> '1m05s', 65.5 -> '1m05,5s', 3723 -> '1h02m03s'."""
+    whole, tenth = divmod(round(seconds * 10), 10)
+    minutes, secs = divmod(whole, 60)
     hours, minutes = divmod(minutes, 60)
-    return f"{hours}h{minutes:02}m{secs:02}s" if hours else f"{minutes}m{secs:02}s"
+    text = f"{minutes:02}m{secs:02}" if hours else f"{minutes}m{secs:02}"
+    return (f"{hours}h" if hours else "") + text + (f",{tenth}s" if tenth else "s")
 
 
 @dataclass
@@ -148,8 +150,8 @@ class Job:
     url: str
     format: str
     folder: Path
-    start: int = 0  # trecho escolhido, em segundos
-    end: int | None = None  # None: até o final do vídeo
+    start: float = 0  # trecho escolhido, em segundos
+    end: float | None = None  # None: até o final do vídeo
     clip_length: float | None = None  # só é conhecido depois da consulta ao site
     status: str = "queued"  # queued, downloading, converting, done, error
     progress: float = 0
@@ -519,8 +521,8 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1
 class JobRequest(BaseModel):
     url: str = Field(max_length=2000)
     format: Literal["mp4", "mp3"]
-    start: int = Field(0, ge=0)
-    end: int | None = Field(None, ge=0)
+    start: float = Field(0, ge=0, allow_inf_nan=False)
+    end: float | None = Field(None, ge=0, allow_inf_nan=False)
 
 
 class PreviewRequest(BaseModel):
