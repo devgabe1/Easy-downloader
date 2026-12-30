@@ -1,0 +1,139 @@
+/* Inspirado nas capas de fita virgem: etiqueta branca para preencher e faixas de cor.
+   As faixas são a barra de progresso. */
+:root {
+  --fog: #e3e8f1;
+  --label: #ffffff;
+  --ink: #1b2352;
+  --cobalt: #2743d2;
+  --pink: #f2557e;
+  --orange: #ff7a1a;
+  --sun: #ffc52e;
+  --error: #a8123e;
+}
+
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+
+body {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--fog);
+  color: var(--ink);
+  font: 400 1.0625rem/1.5 Archivo, "Segoe UI", sans-serif;
+}
+
+main {
+  width: min(100% - 2.5rem, 54rem);
+  margin: auto;
+  padding: 2rem 0 0.5rem;
+}
+
+h1 {
+  font-size: clamp(2.1rem, 7.6vw, 5rem);
+  font-weight: 800;
+  font-stretch: 125%;
+  line-height: 1;
+  letter-spacing: -0.035em;
+  margin-bottom: 2.25rem;
+}
+
+form {
+  background: var(--label);
+  border-radius: 6px;
+  padding: clamp(1.25rem, 4vw, 2.25rem);
+}
+
+form > label { font-weight: 600; }
+
+#url {
+  display: block;
+  width: 100%;
+  padding: 0.5rem 0 0.6rem;
+  border: 0;
+  border-bottom: 3px solid var(--ink);
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: clamp(1.15rem, 3.4vw, 1.75rem);
+}
+#url::placeholder { color: #69708f; }
+#url:focus { outline: none; border-color: var(--cobalt); box-shadow: 0 3px 0 var(--cobalt); }
+#url[aria-invalid="true"] { border-color: var(--error); }
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1.75rem;
+}
+
+fieldset { display: flex; flex-wrap: wrap; gap: 0.5rem; border: 0; padding: 0; min-width: 0; }
+
+.choice { position: relative; cursor: pointer; }
+.choice input { position: absolute; inset: 0; opacity: 0; cursor: inherit; }
+.choice span {
+  display: block;
+  padding: 0.75rem 1.1rem;
+  border: 2px solid #b9c1d8;
+  border-radius: 4px;
+}
+.choice input:checked + span { border-color: var(--ink); background: var(--sun); }
+.choice input:focus-visible + span { outline: 3px solid var(--cobalt); outline-offset: 3px; }
+
+button {
+  padding: 0.75rem 2.25rem;
+  border: 0;
+  border-radius: 4px;
+  background: var(--cobalt);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  font-stretch: 112%;
+  cursor: pointer;
+}
+button:hover { background: #1c33ad; }
+button:disabled { background: #69708f; cursor: progress; }
+button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 3px; }
+
+.status { min-height: 6rem; padding-top: 1rem; }
+#message { font-weight: 700; }
+#message.error { color: var(--error); }
+#title { overflow-wrap: anywhere; }
+#save { color: var(--cobalt); font-weight: 600; }
+
+#tape { --progress: 0; display: grid; gap: 6px; }
+#tape i { height: clamp(14px, 3.2vh, 28px); background: #cdd5e5; overflow: hidden; }
+#tape i::before {
+  content: "";
+  display: block;
+  height: 100%;
+  background: var(--band);
+  transform: scaleX(var(--progress));
+  transform-origin: left;
+  transition: transform 0.6s ease-out;
+}
+#tape i:nth-child(1) { --band: var(--cobalt); }
+#tape i:nth-child(2) { --band: var(--pink); }
+#tape i:nth-child(3) { --band: var(--orange); }
+#tape i:nth-child(4) { --band: var(--sun); }
+/* Parado, o site mostra as faixas cheias; ao baixar, elas esvaziam e viram progresso. */
+#tape.idle { --progress: 1; }
+
+footer { padding: 1rem 1.25rem 1.25rem; text-align: center; font-size: 0.9375rem; }
+
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+@media (max-width: 34rem) {
+  .actions, button { width: 100%; }
+  fieldset { width: 100%; }
+  .choice { flex: 1; text-align: center; }
+  .choice span { padding-inline: 0.5rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #tape i::before { transition: none; }
+}
