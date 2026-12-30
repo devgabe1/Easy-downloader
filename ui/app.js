@@ -65,11 +65,17 @@ async function waitForJob(id) {
 }
 
 async function deliver(id) {
+  let done = "Pronto. O arquivo está na sua pasta de downloads.";
   const desktop = window.pywebview?.api;
   if (desktop) {
     const result = await desktop.save(id);
-    if (!result.ok) throw new Error("Não foi possível salvar na pasta Downloads. Confira se há espaço no disco.");
+    if (!result.ok) throw new Error("Não foi possível salvar o arquivo. Confira se há espaço no disco.");
     title.textContent = result.name;
+    done = {
+      downloads: "Pronto. O arquivo está na sua pasta Downloads.",
+      chosen: `Pronto. O arquivo está na pasta “${result.folder.split(/[\\/]/).filter(Boolean).pop()}”.`,
+      fallback: `A pasta ${result.folder} não estava disponível, então salvei em Downloads.`,
+    }[result.place];
     save.textContent = "Abrir pasta";
     save.href = "#";
     save.onclick = (event) => {
@@ -81,7 +87,29 @@ async function deliver(id) {
     save.click();
   }
   save.hidden = false;
+  return done;
 }
+
+function showFolder(folder) {
+  $("folder-path").textContent = folder.default ? "Downloads" : folder.path;
+  $("folder-path").title = folder.path;
+  $("folder-reset").hidden = folder.default;
+  $("folder").hidden = false;
+  if (folder.error) say(folder.error, true);
+}
+
+// A escolha da pasta só existe no programa; no navegador, quem decide é o próprio navegador.
+async function setupFolder() {
+  const desktop = window.pywebview.api;
+  $("folder-change").addEventListener("click", async () => showFolder(await desktop.choose_folder()));
+  $("folder-reset").addEventListener("click", async () => {
+    showFolder(await desktop.reset_folder());
+    $("folder-change").focus();
+  });
+  showFolder(await desktop.folder());
+}
+if (window.pywebview?.api?.folder) setupFolder();
+else window.addEventListener("pywebviewready", setupFolder, { once: true });
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -107,8 +135,7 @@ form.addEventListener("submit", async (event) => {
       body: JSON.stringify({ url, format: new FormData(form).get("format") }),
     });
     await waitForJob(job.id);
-    await deliver(job.id);
-    say("Pronto. O arquivo está na sua pasta de downloads.");
+    say(await deliver(job.id));
   } catch (error) {
     resetTape();
     input.setAttribute("aria-invalid", "true");

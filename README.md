@@ -6,7 +6,7 @@ Use só com vídeos seus ou que você tem permissão para baixar.
 ## Usar
 
 Baixe em https://devgabe1.github.io/Easy-downloader/ e abra `EasyDownloader.exe`. Não precisa instalar nada; funciona no Windows 10 e 11 (64 bits).
-Os arquivos vão para a pasta Downloads. Ao abrir, o programa procura uma versão nova do yt-dlp,
+Os arquivos vão para a pasta Downloads; em "Trocar pasta", dá para escolher outra, e o programa lembra dela. Ao abrir, o programa procura uma versão nova do yt-dlp,
 que é o que resolve a maioria das falhas. O registro de erros fica em `%LOCALAPPDATA%\EasyDownloader\log.txt`.
 
 Para rodar pelo código, com Python 3.11+, abra `iniciar.bat` e acesse http://localhost:8000.

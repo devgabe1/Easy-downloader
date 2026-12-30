@@ -1,12 +1,14 @@
 """Easy Downloader como programa: a mesma API e o mesmo site, numa janela própria."""
 
 import ctypes
+import json
 import logging
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -47,11 +49,81 @@ def free_path(folder: Path, name: str) -> Path:
     return target
 
 
+class Settings:
+    """Preferências guardadas entre uma abertura e outra."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def folder(self) -> Path | None:
+        """Pasta escolhida, ou None para usar Downloads."""
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))["pasta"]
+            return Path(value) if value else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def set_folder(self, folder: Path | None) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps({"pasta": str(folder) if folder else None}, ensure_ascii=False)
+        self.path.write_text(text, encoding="utf-8")
+
+
+def is_writable(folder: Path) -> bool:
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            return True
+    except OSError:
+        return False
+
+
+def move_into(folder: Path, file: Path) -> Path:
+    target = free_path(folder, file.name)
+    try:
+        shutil.move(file, target)
+    except OSError:
+        # Entre discos diferentes o arquivo é copiado: não deixa uma cópia pela metade.
+        target.unlink(missing_ok=True)
+        raise
+    # A data do arquivo passa a ser a do download, para aparecer no topo da pasta.
+    os.utime(target)
+    return target
+
+
 class Bridge:
     """Funções que a página pode chamar; só existem dentro da janela do programa."""
 
-    def __init__(self) -> None:
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
         self._saved: dict[str, Path] = {}
+        self._window = None
+
+    def folder(self) -> dict:
+        chosen = self._settings.folder()
+        return {"path": str(chosen or downloads_dir()), "default": chosen is None}
+
+    def choose_folder(self) -> dict:
+        current = Path(self.folder()["path"])
+        picked = self._window.create_file_dialog(
+            webview.FileDialog.FOLDER, directory=str(current) if current.is_dir() else ""
+        )
+        if not picked:
+            return self.folder()
+        folder = Path(picked[0])
+        if not is_writable(folder):
+            return self.folder() | {"error": "O Windows não deixa salvar nessa pasta. Escolha outra."}
+        return self._store(None if folder == downloads_dir() else folder)
+
+    def reset_folder(self) -> dict:
+        return self._store(None)
+
+    def _store(self, folder: Path | None) -> dict:
+        try:
+            self._settings.set_folder(folder)
+        except OSError:
+            log.exception("Falha ao guardar a pasta")
+            return self.folder() | {"error": "Não foi possível guardar a escolha da pasta."}
+        return self.folder()
 
     def save(self, job_id: str) -> dict:
         from api import main
@@ -59,18 +131,25 @@ class Bridge:
         job = main.jobs.get(job_id)
         if job is None or job.status != "done" or job.file is None:
             return {"ok": False}
+        chosen = self._settings.folder()
+        if chosen is not None:
+            try:
+                # Não recria a pasta: ela pode estar num pen drive que foi retirado.
+                if not chosen.is_dir():
+                    raise FileNotFoundError(chosen)
+                self._saved[job_id] = target = move_into(chosen, job.file)
+                return {"ok": True, "name": target.name, "folder": str(chosen), "place": "chosen"}
+            except OSError:
+                log.exception("Falha ao salvar na pasta escolhida, usando Downloads")
         try:
             folder = downloads_dir()
             folder.mkdir(parents=True, exist_ok=True)
-            target = free_path(folder, job.file.name)
-            shutil.move(job.file, target)
+            self._saved[job_id] = target = move_into(folder, job.file)
         except OSError:
             log.exception("Falha ao salvar em Downloads")
             return {"ok": False}
-        # A data do arquivo passa a ser a do download, para aparecer no topo da pasta.
-        os.utime(target)
-        self._saved[job_id] = target
-        return {"ok": True, "name": target.name}
+        place = "downloads" if chosen is None else "fallback"
+        return {"ok": True, "name": target.name, "folder": str(chosen or folder), "place": place}
 
     def show(self, job_id: str) -> None:
         path = self._saved.get(job_id)
@@ -131,10 +210,12 @@ class Program:
 def main() -> None:
     setup_logging()
     program = Program()
+    bridge = Bridge(Settings(DATA_DIR / "config.json"))
     window = webview.create_window(
-        "Easy Downloader", html=PAGE.format("Abrindo…"), js_api=Bridge(),
-        width=1000, height=780, min_size=(380, 560), background_color="#e3e8f1",
+        "Easy Downloader", html=PAGE.format("Abrindo…"), js_api=bridge,
+        width=1000, height=min(820, webview.screens[0].height - 60), min_size=(380, 560), background_color="#e3e8f1",
     )
+    bridge._window = window
     webview.start(program.boot, window, gui="edgechromium")
     program.stop()
     logging.shutdown()

@@ -92,3 +92,75 @@ def test_never_overwrites_downloads(tmp_path):
     (tmp_path / "a.mp4").touch()
     (tmp_path / "a (2).mp4").touch()
     assert free_path(tmp_path, "a.mp4").name == "a (3).mp4"
+
+
+class FakeWindow:
+    def __init__(self, picked):
+        self.picked = picked
+
+    def create_file_dialog(self, *_, **__):
+        return self.picked
+
+
+@pytest.fixture
+def bridge(monkeypatch, tmp_path):
+    """Programa com Downloads falso e um download pronto, de id "x"."""
+    from api import main
+    from desktop import app
+
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    monkeypatch.setattr(app, "downloads_dir", lambda: downloads)
+    ready = tmp_path / "temp" / "video.mp4"
+    ready.parent.mkdir()
+    ready.write_bytes(b"video")
+    monkeypatch.setitem(main.jobs, "x", main.Job("x", "", "mp4", ready.parent, status="done", file=ready))
+    return app.Bridge(app.Settings(tmp_path / "dados" / "config.json"))
+
+
+def test_saves_to_downloads_by_default(bridge, tmp_path):
+    assert bridge.folder()["default"]
+    assert bridge.save("x")["place"] == "downloads"
+    assert (tmp_path / "Downloads" / "video.mp4").read_bytes() == b"video"
+
+
+def test_remembers_chosen_folder(bridge, tmp_path):
+    from desktop import app
+
+    chosen = tmp_path / "Meus vídeos"
+    chosen.mkdir()
+    bridge._window = FakeWindow((str(chosen),))
+    assert bridge.choose_folder() == {"path": str(chosen), "default": False}
+    reopened = app.Bridge(app.Settings(bridge._settings.path))
+    assert reopened.save("x")["place"] == "chosen"
+    assert (chosen / "video.mp4").exists()
+    assert reopened.reset_folder()["default"]
+
+
+def test_cancelling_keeps_folder(bridge):
+    bridge._window = FakeWindow(None)
+    assert bridge.choose_folder()["default"]
+
+
+def test_refuses_folder_without_permission(bridge, monkeypatch, tmp_path):
+    from desktop import app
+
+    monkeypatch.setattr(app, "is_writable", lambda folder: False)
+    bridge._window = FakeWindow((str(tmp_path),))
+    result = bridge.choose_folder()
+    assert result["default"] and result["error"]
+
+
+def test_missing_folder_falls_back_to_downloads(bridge, tmp_path):
+    gone = tmp_path / "pen drive"
+    bridge._settings.set_folder(gone)
+    assert bridge.save("x")["place"] == "fallback"
+    assert (tmp_path / "Downloads" / "video.mp4").exists()
+    assert not gone.exists()
+
+
+def test_damaged_settings_use_downloads(bridge):
+    bridge._settings.path.parent.mkdir()
+    for text in ("{quebrado", "[]", "null", '{"pasta": 5}'):
+        bridge._settings.path.write_text(text, encoding="utf-8")
+        assert bridge.folder()["default"]
