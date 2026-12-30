@@ -68,7 +68,27 @@
         <button id="folder-change" class="link" type="button">Trocar pasta</button>
         <button id="folder-reset" class="link" type="button" hidden>Voltar para Downloads</button>
       </div>
+
+      <div id="session" class="folder" hidden>
+        <p>Se o YouTube recusar, o programa usa os cookies do seu navegador.</p>
+        <button id="session-undo" class="link" type="button">Não permitir mais</button>
+      </div>
     </form>
+
+    <dialog id="ask" aria-labelledby="ask-title">
+      <form method="dialog">
+        <h2 id="ask-title">Usar os cookies do seu navegador?</h2>
+        <p>O YouTube recusou o acesso sem conta. Como último recurso, o programa pode ler os cookies do navegador
+          (<b id="ask-browsers"></b>) e fazer o pedido como se fosse você.</p>
+        <p>Os cookies são lidos só neste computador, e os do YouTube são enviados só a ele. O YouTube pode associar os
+          downloads à sua conta e até limitá-la.</p>
+        <p>A resposta “Permitir” vale para as próximas vezes. Dá para desfazer nesta tela.</p>
+        <div class="ask-actions">
+          <button value="no" autofocus>Não usar</button>
+          <button value="yes">Permitir</button>
+        </div>
+      </form>
+    </dialog>
 
     <div class="status">
       <p id="message" role="status"></p>

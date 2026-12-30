@@ -11,9 +11,10 @@ const STATUS_TEXT = {
 };
 
 class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, askBrowsers = []) {
     super(message);
     this.status = status;
+    this.askBrowsers = askBrowsers;
   }
 }
 
@@ -26,7 +27,7 @@ async function api(path, options) {
   }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new ApiError(typeof body.detail === "string" ? body.detail : "O servidor não aceitou o pedido. Confira o link.", response.status);
+    throw new ApiError(typeof body.detail === "string" ? body.detail : "O servidor não aceitou o pedido. Confira o link.", response.status, body.ask_browsers);
   }
   return body;
 }
@@ -48,6 +49,53 @@ function say(text, isError = false) {
   message.classList.toggle("error", isError);
 }
 
+// Os cookies do navegador só são lidos depois de um "Permitir" aqui; quem confere é a API.
+let answer = null; // a pergunta em aberto, se houver
+let refused = false; // um "não" vale até fechar o programa
+
+function showSession(allowed) {
+  $("session").hidden = !allowed;
+}
+
+async function permitSession(allowed) {
+  const saved = await api("/api/browser-session", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ allowed }),
+  });
+  showSession(saved.allowed);
+  document.dispatchEvent(new CustomEvent("previewsclosed", { detail: saved.closed_previews }));
+}
+
+function askSession(browsers) {
+  if (refused) return Promise.resolve(false);
+  answer ??= new Promise((resolve) => {
+    $("ask-browsers").textContent = browsers.join(", ");
+    $("ask").returnValue = "";
+    $("ask").addEventListener("close", () => {
+      answer = null;
+      refused = $("ask").returnValue !== "yes";
+      resolve(!refused);
+    }, { once: true });
+    $("ask").showModal();
+  });
+  return answer;
+}
+
+// Faz o pedido; se só faltar a permissão, pergunta e continua de onde parou.
+async function withSession(run) {
+  try {
+    return await run({});
+  } catch (error) {
+    if (!error.askBrowsers?.length || !(await askSession(error.askBrowsers))) throw error;
+    await permitSession(true);
+    return run({ only_session: true });
+  }
+}
+
+$("session-undo").addEventListener("click", () => permitSession(false).catch((error) => say(error.message, true)));
+api("/api/browser-session").then(({ allowed }) => showSession(allowed)).catch(() => {});
+
 async function waitForJob(id) {
   let failures = 0;
   while (true) {
@@ -62,7 +110,7 @@ async function waitForJob(id) {
       continue;
     }
     title.textContent = job.title;
-    if (job.status === "error") throw new Error(job.error);
+    if (job.status === "error") throw new ApiError(job.error, 502, job.ask_browsers);
     setProgress(job.progress);
     if (job.status === "done") return;
     say(STATUS_TEXT[job.status](job));
@@ -162,13 +210,17 @@ form.addEventListener("submit", async (event) => {
   setProgress(0);
   say("Procurando o vídeo…");
   try {
-    const job = await api("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, format: new FormData(form).get("format"), ...clip }),
+    const format = new FormData(form).get("format");
+    const id = await withSession(async (session) => {
+      const job = await api("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url, format, ...clip, ...session }),
+      });
+      await waitForJob(job.id);
+      return job.id;
     });
-    await waitForJob(job.id);
-    say(await deliver(job.id));
+    say(await deliver(id));
   } catch (error) {
     resetTape();
     input.setAttribute("aria-invalid", "true");

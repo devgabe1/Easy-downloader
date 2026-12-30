@@ -15,6 +15,7 @@ let from = 0, to = 0; // trecho com a precisão da alça; os campos mostram déc
 let slide = null, slideStart = 0; // animação do risco e o tempo do vídeo em que ela começou
 let seekTimer = null;
 let loadedLink = "";
+let previewId = "";
 let request = 0;
 let stopAt = null; // onde parar ao tocar só o trecho
 let nextSeek = null;
@@ -163,7 +164,7 @@ function unload() {
   slide?.cancel();
   clearTimeout(seekTimer);
   media = companion = nextSeek = slide = seekTimer = null;
-  loadedLink = "";
+  loadedLink = previewId = "";
   player.hidden = true;
   for (const element of [video, audio]) {
     element.removeAttribute("src");
@@ -203,16 +204,17 @@ async function loadPreview() {
   tell("Carregando a prévia…");
   let preview;
   try {
-    preview = await api("/api/previews", {
+    preview = await withSession((session) => api("/api/previews", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: link }),
-    });
+      body: JSON.stringify({ url: link, ...session }),
+    }));
   } catch (error) {
     if (mine === request) unavailable(error);
     return;
   }
   if (mine !== request) return;
+  previewId = preview.id;
   if (!preview.tracks.length) return failed("Este vídeo não tem uma versão que toque aqui.");
   try {
     const hasVideo = preview.tracks.includes("video"), hasAudio = preview.tracks.includes("audio");
@@ -341,6 +343,9 @@ input.addEventListener("input", () => {
   typing = setTimeout(loadPreview, TYPING_MS);
 });
 form.addEventListener("submit", pause);
+document.addEventListener("previewsclosed", ({ detail }) => {
+  if (previewId && detail.includes(previewId)) failed("A prévia foi encerrada porque usava os cookies do navegador.");
+});
 $("clip").addEventListener("change", () => {
   panel.hidden = !$("clip").checked;
   if (panel.hidden) pause();

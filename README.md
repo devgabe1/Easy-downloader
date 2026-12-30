@@ -16,6 +16,31 @@ Se a prévia não carregar, os tempos escritos funcionam do mesmo jeito. Só o t
 
 Para rodar pelo código, com Python 3.11+, abra `iniciar.bat` e acesse http://localhost:8000.
 
+## Quando o YouTube bloqueia
+
+O YouTube às vezes responde "confirme que você não é um robô" (`Sign in to confirm you're not a bot`), 403 ou 429
+para o computador inteiro. Nesses casos o programa não desiste na primeira recusa:
+
+- tenta clientes diferentes do YouTube, um por vez, cada um com sua própria configuração;
+- se todos forem recusados, **pergunta na tela** se pode usar a sessão de um navegador instalado (Firefox, Chrome, Edge, Brave, Vivaldi ou Chromium).
+  Sem o seu "Permitir", nenhum cookie do navegador é lido. A permissão fica guardada em `%LOCALAPPDATA%\EasyDownloader\permissoes.json`,
+  e "Não permitir mais", na tela, a desfaz.
+  O yt-dlp lê os cookies do perfil inteiro, só no seu computador, e envia a cada site apenas os dele.
+  O Firefox é tentado primeiro. Chrome e Edge podem recusar a leitura dos cookies no Windows; nesse caso use o Firefox ou um `cookies.txt`.
+- o mesmo vale para a prévia e para o download.
+
+O programa guarda na memória o último método do YouTube que funcionou (prévia ou download).
+Se foi a sessão do navegador, a próxima consulta ainda faz a primeira tentativa normal; se ela falhar,
+vai direto para essa sessão, sem perguntar de novo — a permissão já está concedida.
+Se o último método foi um cliente anônimo, a sequência normal de tentativas continua valendo.
+
+Para fornecer sua própria sessão, salve um arquivo `cookies.txt` (formato Netscape, exportado por extensão de navegador)
+em `%LOCALAPPDATA%\EasyDownloader\cookies.txt` ou aponte o caminho na variável `EASYDL_COOKIES`. Ele é tentado antes dos clientes anônimos.
+Para escolher o navegador, use `EASYDL_COOKIES_FROM_BROWSER="firefox"` ou `EASYDL_COOKIES_FROM_BROWSER="chrome:Profile 1"`.
+Para não usar sessões de navegador, defina `EASYDL_NO_BROWSER_COOKIES=1`.
+
+Se todas as tentativas falharem, o bloqueio é do IP naquele momento: espere alguns minutos e tente de novo.
+
 ## Gerar o .exe
 
 ```powershell

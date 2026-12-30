@@ -1,5 +1,7 @@
 """API local: recebe um link, baixa com yt-dlp e devolve MP4 ou MP3."""
 
+import io
+import json
 import logging
 import os
 import re
@@ -19,15 +21,16 @@ from urllib.parse import parse_qs, urlsplit
 import deno
 import imageio_ffmpeg
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from yt_dlp import YoutubeDL
+from yt_dlp.cookies import CookieLoadError
 from yt_dlp.networking import Request
 from yt_dlp.networking.exceptions import HTTPError, RequestError
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
-from yt_dlp.utils import DownloadError, ExtractorError, download_range_func
+from yt_dlp.utils import DownloadError, YoutubeDLError, download_range_func
 
 SITE_DIR = Path(__file__).resolve().parent.parent / "ui"
 MAX_DURATION_S = 2 * 60 * 60
@@ -46,9 +49,92 @@ TIKTOK_SHORT_HOSTS = {"vm.tiktok.com", "vt.tiktok.com"}
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
 # Só estes extratores: um redirecionamento nunca leva o yt-dlp a outro site ou a um perfil inteiro.
 EXTRACTORS = ["youtube", "tiktok", r"vm\.tiktok", "instagram"]
-# O YouTube recusa de forma intermitente (403) os links obtidos pelo cliente "visionos".
-# Ele fica só para a segunda tentativa, caso os outros clientes não sirvam.
-YOUTUBE_CLIENTS = [["default", "-visionos"], ["default"], ["default", "-visionos"]]
+# Clientes do YouTube que ainda entregam formatos sem login, em ordens diferentes.
+# O site recusa um cliente de cada vez (403, "not a bot", "no video formats found"), então
+# cada tentativa usa um cliente independente; a mesma lista três vezes só repetia o bloqueio.
+YOUTUBE_CLIENTS = [
+    ["default", "-visionos"],  # tv_samsung: o mais rápido quando está liberado
+    ["visionos"],              # app da Apple Vision
+    ["ios_producer"],          # app de produção do iOS
+    ["web_embedded"],          # player incorporado em outros sites
+    ["android_vr"],            # último recurso: só o formato junto, em resolução menor
+]
+# Com a sessão do navegador, clientes que aceitam cookies e devolvem a melhor qualidade.
+YOUTUBE_COOKIE_CLIENTS = ["default", "-visionos", "web_embedded"]
+COOKIES_FILE_NAME = "cookies.txt"
+PERMISSION_FILE_NAME = "permissoes.json"
+RETRY_PAUSE_S = 0.4
+
+# Mensagens que mudam de uma tentativa para outra: bloqueio temporário, link vencido,
+# cliente que não serve para aquele vídeo. Vale tentar de novo com outra configuração.
+RETRYABLE_ERRORS = (
+    "not a bot",
+    "sign in to confirm",
+    "sign in",
+    "http error 403",
+    "http error 410",
+    "http error 429",
+    "http error 5",
+    "too many requests",
+    "rate-limit",
+    "rate limit",
+    "ip address is blocked",
+    "format is not available",
+    "no video formats found",
+    "no formats found",
+    "drm protected",
+    "ffmpeg exited",
+    "timed out",
+    "connection reset",
+    "temporarily unavailable",
+    "unable to download video data",
+    "failed to resolve",
+    "player response",
+    "preview track unavailable",
+)
+# Erros de verdade sobre o vídeo: não adianta trocar de cliente ou de sessão.
+PERMANENT_ERRORS = (
+    "confirm your age",
+    "age-restricted",
+    "age restricted",
+    "this video is private",
+    "private video",
+    "video unavailable",
+    "has been removed",
+    "not available in your country",
+    "members-only",
+    "join this channel",
+    "this live event will begin",
+)
+# Recusas do site, e não queda de conexão: só elas justificam pedir a sessão do navegador.
+REFUSAL_ERRORS = (
+    "not a bot",
+    "sign in",
+    "http error 403",
+    "http error 429",
+    "too many requests",
+    "rate-limit",
+    "rate limit",
+    "ip address is blocked",
+)
+COOKIE_ERRORS = (
+    "failed to decrypt",
+    "cookies database",
+    "failed to load cookies",
+    "cookies file",
+    "netscape",
+    "could not find",
+    "unsupported browser",
+    "cookiesfrombrowser",
+)
+FIREFOX_COOKIE_DB = "cookies.sqlite"
+CHROMIUM_BROWSERS = (
+    ("chrome", ("Google", "Chrome", "User Data")),
+    ("edge", ("Microsoft", "Edge", "User Data")),
+    ("brave", ("BraveSoftware", "Brave-Browser", "User Data")),
+    ("vivaldi", ("Vivaldi", "User Data")),
+    ("chromium", ("Chromium", "User Data")),
+)
 H264 = "[vcodec~='^(avc|h264)']"
 # Vídeos com dublagem automática têm várias faixas, e a padrão pode ser a dublada.
 ORIGINAL_AUDIO = "ba[format_note*=original]"
@@ -65,6 +151,184 @@ def deno_path() -> str:
 
 class UserError(Exception):
     """Erro cuja mensagem pode ser mostrada a quem usa o site."""
+
+
+@dataclass(frozen=True)
+class AccessProfile:
+    """Uma forma de pedir o vídeo ao site: quais clientes e, talvez, qual sessão."""
+
+    name: str
+    clients: list[str] | None = None
+    cookiesfrombrowser: tuple | None = None
+    cookiefile: Path | None = None
+
+
+# Último perfil do YouTube que funcionou de fato (prévia ou download).
+last_youtube_method: AccessProfile | None = None
+
+
+def remember_youtube_method(url: str, profile: AccessProfile) -> None:
+    """Guarda o método que acabou de funcionar para o YouTube."""
+    global last_youtube_method
+    if site_name(url) == "YouTube":
+        last_youtube_method = profile
+
+
+def data_dir() -> Path:
+    """Mesma pasta de dados do programa (desktop/app.py)."""
+    local = os.environ.get("LOCALAPPDATA")
+    return (Path(local) if local else Path.home() / ".config") / "EasyDownloader"
+
+
+def cookie_file() -> Path | None:
+    """cookies.txt fornecido por quem usa, em EASYDL_COOKIES ou na pasta de dados."""
+    chosen = os.environ.get("EASYDL_COOKIES", "").strip()
+    path = Path(chosen).expanduser() if chosen else data_dir() / COOKIES_FILE_NAME
+    return path if path.is_file() else None
+
+
+def read_cookie_file(path: Path) -> io.StringIO:
+    """Cópia em memória: o yt-dlp regrava o arquivo que recebe, e este é da pessoa."""
+    try:
+        return io.StringIO(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        raise CookieLoadError("failed to load cookies") from exc
+
+
+def firefox_cookie_source() -> tuple | None:
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    profiles = Path(appdata) / "Mozilla" / "Firefox" / "Profiles"
+    try:
+        if any((p / FIREFOX_COOKIE_DB).is_file() for p in profiles.iterdir() if p.is_dir()):
+            return ("firefox",)
+    except OSError:
+        pass
+    return None
+
+
+def chromium_cookie_sources() -> list[tuple]:
+    """Perfis dos navegadores Chromium, do cookie mais recente para o mais antigo."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return []
+    sources: list[tuple] = []
+    for browser, parts in CHROMIUM_BROWSERS:
+        root = Path(local).joinpath(*parts)
+        databases: list[tuple[float, str]] = []
+        try:
+            for profile in root.iterdir():
+                if not profile.is_dir():
+                    continue
+                for relative in (("Network", "Cookies"), ("Cookies",)):
+                    database = profile.joinpath(*relative)
+                    if database.is_file():
+                        databases.append((database.stat().st_mtime, profile.name))
+                        break
+        except OSError:
+            continue
+        for _, profile_name in sorted(databases, reverse=True)[:2]:
+            sources.append((browser, profile_name))
+    return sources
+
+
+def browser_cookie_sources() -> list[tuple]:
+    """Sessões que podem ser tentadas quando o YouTube bloqueia o acesso anônimo.
+
+    EASYDL_COOKIES_FROM_BROWSER="firefox" ou "chrome:Default" escolhe uma sessão;
+    EASYDL_NO_BROWSER_COOKIES=1 desliga essa reserva.
+    """
+    if os.environ.get("EASYDL_NO_BROWSER_COOKIES", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return []
+    spec = os.environ.get("EASYDL_COOKIES_FROM_BROWSER", "").strip()
+    if spec:
+        browser, _, profile = spec.partition(":")
+        return [(browser.strip().lower(), profile.strip() or None)]
+    sources: list[tuple] = []
+    firefox = firefox_cookie_source()
+    if firefox:
+        sources.append(firefox)
+    sources.extend(chromium_cookie_sources())
+    return sources
+
+
+def browser_session_allowed() -> bool:
+    """A pessoa respondeu na tela que o programa pode ler os cookies do navegador."""
+    try:
+        saved = json.loads((data_dir() / PERMISSION_FILE_NAME).read_text(encoding="utf-8"))
+        return saved["sessao_do_navegador"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def allow_browser_session(allowed: bool) -> None:
+    path = data_dir() / PERMISSION_FILE_NAME
+    if not allowed:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"sessao_do_navegador": True}), encoding="utf-8")
+
+
+def browsers_to_ask(message: str, url: str) -> list[str]:
+    """Navegadores cuja sessão ainda poderia ser tentada, se a pessoa permitir."""
+    text = message.lower()
+    refused = any(t in text for t in REFUSAL_ERRORS) and not any(t in text for t in PERMANENT_ERRORS)
+    if site_name(url) != "YouTube" or not refused or browser_session_allowed():
+        return []
+    return list(dict.fromkeys(source[0].capitalize() for source in browser_cookie_sources()))
+
+
+def access_profiles(url: str, only_session: bool = False) -> list[AccessProfile]:
+    """Ordem das tentativas: cookies.txt (se houver), clientes anônimos, sessão do navegador.
+
+    A sessão só entra com permissão. "only_session" retoma a lista do ponto em que ela parou para perguntar.
+    Se o último método que funcionou usava cookies, a primeira tentativa continua sendo a normal (o
+    primeiro cliente anônimo) e, se ela falhar, a próxima já é aquele método com cookies.
+    """
+    if site_name(url) != "YouTube":
+        # TikTok e Instagram não usam os cookies do navegador aqui: só a repetição normal.
+        return [AccessProfile("padrao")] * 3
+    file = cookie_file()
+    # O arquivo fornecido vem primeiro; se estiver quebrado, a escada continua sem ele.
+    file_profile = AccessProfile("arquivo-cookies", YOUTUBE_COOKIE_CLIENTS, cookiefile=file) if file is not None else None
+    anonymous = [
+        AccessProfile(f"youtube-{index + 1}", clients)
+        for index, clients in enumerate(YOUTUBE_CLIENTS)
+    ]
+    sessions = [
+        AccessProfile(f"sessao-{source[0]}", YOUTUBE_COOKIE_CLIENTS, source)
+        for source in (browser_cookie_sources() if browser_session_allowed() else [])
+    ]
+    if only_session and sessions:
+        return sessions
+    profiles = ([file_profile] if file_profile else []) + anonymous + sessions
+    remembered = last_youtube_method
+    if remembered is None or not profiles:
+        return profiles
+    target: AccessProfile | None = None
+    if remembered.cookiesfrombrowser is not None:
+        if sessions:
+            target = next((p for p in sessions if p.cookiesfrombrowser == remembered.cookiesfrombrowser), sessions[0])
+    elif remembered.cookiefile is not None:
+        target = file_profile
+    if target is None or target == profiles[0]:
+        return profiles
+    # Primeira tentativa normal; se falhar, vai direto para o método com cookies que já venceu.
+    return [profiles[0], target] + [p for p in profiles[1:] if p != target]
+
+
+def is_retryable(message: str) -> bool:
+    text = message.lower()
+    if any(term in text for term in PERMANENT_ERRORS):
+        return False
+    return any(term in text for term in RETRYABLE_ERRORS) or is_cookie_error(message)
+
+
+def is_cookie_error(message: str) -> bool:
+    text = message.lower()
+    return any(term in text for term in COOKIE_ERRORS)
 
 
 def youtube_url(host: str, path: list[str], query: str) -> str | None:
@@ -153,6 +417,8 @@ class Job:
     folder: Path
     start: float = 0  # trecho escolhido, em segundos
     end: float | None = None  # None: até o final do vídeo
+    only_session: bool = False  # retoma depois que a pessoa permitiu usar o navegador
+    ask_browsers: list[str] = field(default_factory=list)
     clip_length: float | None = None  # só é conhecido depois da consulta ao site
     status: str = "queued"  # queued, downloading, converting, done, error
     progress: float = 0
@@ -184,6 +450,7 @@ class Job:
             "progress": round(self.progress),
             "title": self.title,
             "error": self.error,
+            "ask_browsers": self.ask_browsers,
         }
 
 
@@ -196,7 +463,10 @@ class Preview:
     url: str = ""
     info: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.monotonic)
+    uses_session: bool = False  # consultada com os cookies do navegador
+    closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+    only_session: bool = False
 
 
 jobs: dict[str, Job] = {}
@@ -319,7 +589,11 @@ def clip_options(job: Job) -> dict:
     }
 
 
-def ydl_options(job: Job, attempt: int = 0) -> dict:
+def ydl_options(job: Job, profile: AccessProfile | None = None) -> dict:
+    if profile is None:
+        clients = YOUTUBE_CLIENTS[0] if site_name(job.url) == "YouTube" else None
+        profile = AccessProfile("padrao", clients)
+
     def on_progress(d: dict) -> None:
         total = d.get("total_bytes") or d.get("total_bytes_estimate")
         if d["status"] != "downloading" or not total:
@@ -343,7 +617,6 @@ def ydl_options(job: Job, attempt: int = 0) -> dict:
         "format": format_selector(job.url, job.format),
         "allowed_extractors": EXTRACTORS,
         "match_filter": video_filter(job),
-        "extractor_args": {"youtube": {"player_client": YOUTUBE_CLIENTS[attempt]}},
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -353,6 +626,12 @@ def ydl_options(job: Job, attempt: int = 0) -> dict:
         "progress_hooks": [on_progress],
         "postprocessor_hooks": [on_postprocess],
     }
+    if profile.clients:
+        options["extractor_args"] = {"youtube": {"player_client": profile.clients}}
+    if profile.cookiesfrombrowser:
+        options["cookiesfrombrowser"] = profile.cookiesfrombrowser
+    elif profile.cookiefile is not None:
+        options["cookiefile"] = read_cookie_file(profile.cookiefile)
     if job.format == "mp3":
         options["postprocessors"] = [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
@@ -376,43 +655,54 @@ def known_info(url: str) -> dict | None:
 
 
 def download(job: Job) -> None:
-    """Baixa o vídeo; se o site recusar a transferência, tenta de novo com links novos."""
+    """Baixa o vídeo; se o site recusar, tenta de novo com outro cliente ou sessão."""
     # Ao baixar só um trecho, o yt-dlp ignora a opção "ffmpeg_location" e só olha esta variável.
     FFmpegPostProcessor._ffmpeg_location.set(imageio_ffmpeg.get_ffmpeg_exe())
-    known = known_info(job.url)
-    attempts = [(0, known)] if known else []
-    attempts += [(n, None) for n in range(len(YOUTUBE_CLIENTS))]
-    for attempt, info in attempts:
+    known = None if job.only_session else known_info(job.url)
+    profiles = access_profiles(job.url, job.only_session)
+    attempts: list[tuple[AccessProfile, dict | None]] = [(profiles[0], known)] if known else []
+    attempts += [(profile, None) for profile in profiles]
+    meaningful_error: YoutubeDLError | None = None
+    for index, (profile, info) in enumerate(attempts):
         shutil.rmtree(job.folder, ignore_errors=True)
         job.folder.mkdir()
         job.status = "downloading"
         try:
-            with YoutubeDL(ydl_options(job, attempt)) as ydl:
+            with YoutubeDL(ydl_options(job, profile)) as ydl:
                 if info:
                     ydl.process_ie_result(info, download=True)
                 else:
                     ydl.extract_info(job.url, download=True)
+            remember_youtube_method(job.url, profile)
             return
-        except (DownloadError, ExtractorError) as exc:
-            text = str(exc).lower()
-            # Num trecho, quem acessa o site é o ffmpeg, e a recusa aparece só como código de saída.
-            retry = any(t in text for t in ("http error 403", "format is not available", "ffmpeg exited"))
-            if info and "http error" in text:
-                retry = True
-            if not retry or attempt == len(YOUTUBE_CLIENTS) - 1:
+        except YoutubeDLError as exc:
+            message = str(exc)
+            if not is_retryable(message):
                 raise
-            log.warning("Job %s: tentativa %d recusada, tentando de novo", job.id, attempt + 1)
+            if not is_cookie_error(message):
+                meaningful_error = exc
+            if index == len(attempts) - 1:
+                raise meaningful_error or exc
+            log.warning(
+                "Job %s: tentativa %d (%s) recusada; tentando de novo: %s",
+                job.id, index + 1, profile.name, message.splitlines()[0][:200],
+            )
+            if RETRY_PAUSE_S:
+                time.sleep(RETRY_PAUSE_S)
 
 
-def open_preview(url: str) -> tuple[Preview, dict]:
+def open_preview(url: str, only_session: bool = False) -> tuple[Preview, dict]:
     """Consulta o vídeo e escolhe o que tocar, sem baixar nada."""
     job = Job("", url, "mp4", Path())
-    for attempt in range(len(YOUTUBE_CLIENTS)):
-        options = ydl_options(job, attempt)
+    profiles = access_profiles(url, only_session)
+    meaningful_error: YoutubeDLError | None = None
+    for index, profile in enumerate(profiles):
+        options = ydl_options(job, profile)
         # Vídeos longos podem: o limite vale para o trecho, que ainda vai ser escolhido.
         options |= {"format": preview_selector(), "match_filter": video_filter(job, limit_duration=False)}
-        ydl = YoutubeDL(options)
+        ydl = None
         try:
+            ydl = YoutubeDL(options)
             info = ydl.extract_info(url, download=False) or {}
             if "entries" in info:
                 info = next((entry for entry in info["entries"] if entry), {})
@@ -420,15 +710,62 @@ def open_preview(url: str) -> tuple[Preview, dict]:
             if not formats:
                 raise UserError("Esse post não tem vídeo.")
             tracks = {"audio" if f.get("vcodec") == "none" else "video": f for f in formats}
-            return Preview(ydl, tracks, url, info), info
-        except DownloadError as exc:
-            ydl.close()
-            if "format is not available" not in str(exc).lower() or attempt == len(YOUTUBE_CLIENTS) - 1:
+            # O formato pode ser listado e ainda assim o link devolver 403 (acontece no
+            # formato 18 do tv_samsung em vídeos normais). Um pedido de 2 bytes confirma
+            # que dá para tocar antes de fechar a prévia; se falhar, tenta o próximo cliente.
+            for track in tracks.values():
+                probe_track(ydl, track)
+            uses_session = profile.cookiesfrombrowser is not None
+            if uses_session and not browser_session_allowed():
+                raise UserError("A permissão para usar os cookies do navegador foi desfeita.")
+            remember_youtube_method(url, profile)
+            return Preview(ydl, tracks, url, info, only_session=only_session, uses_session=uses_session), info
+        except YoutubeDLError as exc:
+            if ydl is not None:
+                ydl.close()
+            message = str(exc)
+            if not is_retryable(message):
                 raise
+            if not is_cookie_error(message):
+                meaningful_error = exc
+            if index == len(profiles) - 1:
+                raise meaningful_error or exc
+            log.warning(
+                "Prévia: tentativa %d (%s) recusada; tentando de novo: %s",
+                index + 1, profile.name, message.splitlines()[0][:200],
+            )
+            if RETRY_PAUSE_S:
+                time.sleep(RETRY_PAUSE_S)
         except Exception:
-            ydl.close()
+            if ydl is not None:
+                ydl.close()
             raise
     raise AssertionError("inalcançável")
+
+
+def probe_track(ydl: YoutubeDL, track: dict) -> None:
+    """Confere começo, meio e fim do link: o googlevideo às vezes só libera parte dele."""
+    exact = track.get("filesize")
+    size = exact or track.get("filesize_approx")
+    ranges = [(0, min(PREVIEW_CHUNK, size) - 1 if size else PREVIEW_CHUNK - 1)]
+    if size and size > 1:
+        middle = size // 2
+        ranges.append((middle, min(middle + 4095, size - 1)))
+        tail = max(0, size - 65536)
+        ranges.append((tail, size - 1))
+    for start, end in dict.fromkeys(ranges):
+        headers = {**(track.get("http_headers") or {}), "Range": f"bytes={start}-{end}"}
+        try:
+            with ydl.urlopen(Request(track["url"], headers=headers)) as remote:
+                if remote.status != 206:
+                    raise DownloadError(f"HTTP Error {remote.status}: preview track unavailable")
+                remote.read(16)
+        except HTTPError as exc:
+            if exc.status == 416 and start > 0 and not exact:
+                continue  # o tamanho era estimado e passou do fim do arquivo: o link está bom
+            raise DownloadError(f"HTTP Error {exc.status}: preview track unavailable") from exc
+        except RequestError as exc:
+            raise DownloadError(f"preview track unavailable: {exc}") from exc
 
 
 def read_media(preview: Preview, track: dict, start: int, end: int | None) -> Response:
@@ -436,16 +773,32 @@ def read_media(preview: Preview, track: dict, start: int, end: int | None) -> Re
     last = start + PREVIEW_CHUNK - 1
     last = last if end is None else min(end, last)
     headers = {**(track.get("http_headers") or {}), "Range": f"bytes={start}-{last}"}
-    try:
-        with preview.lock, preview.ydl.urlopen(Request(track["url"], headers=headers)) as remote:
-            if remote.status != 206:
-                raise HTTPException(502, "O site não deixou carregar a prévia.")
-            content = remote.read()
-            content_range = remote.headers["Content-Range"]
-    except HTTPError as exc:
-        raise HTTPException(416 if exc.status == 416 else 502, "O site não deixou carregar a prévia.")
-    except RequestError as exc:
-        log.warning("Prévia: %s", exc)
+    content = content_range = None
+    for attempt in range(2):
+        try:
+            with preview.lock:
+                if preview.closed:
+                    raise HTTPException(404, "Essa prévia foi encerrada.")
+                with preview.ydl.urlopen(Request(track["url"], headers=headers)) as remote:
+                    if remote.status == 416:
+                        raise HTTPException(416, "O site não deixou carregar a prévia.")
+                    if remote.status != 206:
+                        raise RequestError(f"status inesperado do site: {remote.status}")
+                    content = remote.read()
+                    content_range = remote.headers["Content-Range"]
+            break
+        except HTTPError as exc:
+            if exc.status == 416:
+                raise HTTPException(416, "O site não deixou carregar a prévia.")
+            error: Exception = exc
+        except RequestError as exc:
+            error = exc
+        if attempt == 0:
+            # Um 403 passageiro do googlevideo some quando o mesmo bloco é pedido de novo.
+            if RETRY_PAUSE_S:
+                time.sleep(RETRY_PAUSE_S / 2)
+            continue
+        log.warning("Prévia: %s", error)
         raise HTTPException(502, "O site não deixou carregar a prévia.")
     kind = "audio" if track.get("vcodec") == "none" else "video"
     return Response(content, 206, media_type=f"{kind}/mp4", headers={
@@ -453,12 +806,46 @@ def read_media(preview: Preview, track: dict, start: int, end: int | None) -> Re
     })
 
 
+def refresh_preview(preview: Preview) -> None:
+    """Reconsulta o vídeo para trocar links que o googlevideo passou a recusar."""
+    fresh, _ = open_preview(preview.url, preview.only_session)
+    with preview.lock:
+        if preview.closed:
+            fresh.ydl.close()
+            raise UserError("Essa prévia foi encerrada.")
+        old = preview.ydl
+        preview.ydl = fresh.ydl
+        preview.uses_session = fresh.uses_session
+        preview.tracks = fresh.tracks
+        preview.info = fresh.info
+        preview.created_at = time.monotonic()
+    try:
+        old.close()
+    except Exception:
+        log.debug("Prévia: falha ao fechar a consulta antiga", exc_info=True)
+
+
 def close_previews(keep: int = 0) -> None:
     with previews_lock:
         old = [previews.pop(key) for key in list(previews)[: len(previews) - keep]]
     for preview in old:
-        with preview.lock:
-            preview.ydl.close()
+        close_preview(preview)
+
+
+def close_preview(preview: Preview) -> None:
+    with preview.lock:
+        preview.closed = True
+        preview.ydl.close()
+
+
+def close_session_previews() -> list[str]:
+    """Encerra as prévias que carregam os cookies do navegador e devolve quais eram."""
+    with previews_lock:
+        ids = [key for key, preview in previews.items() if preview.uses_session]
+        old = [previews.pop(key) for key in ids]
+    for preview in old:
+        close_preview(preview)
+    return ids
 
 
 def run_job(job: Job) -> None:
@@ -483,6 +870,7 @@ def run_job(job: Job) -> None:
             else:
                 log.warning("Job %s: %s", job.id, exc)
             job.error = friendly_error(str(exc), job.url)
+            job.ask_browsers = browsers_to_ask(str(exc), job.url)
         shutil.rmtree(job.folder, ignore_errors=True)
         job.finished_at = time.monotonic()
         job.status = "error"
@@ -545,10 +933,16 @@ class JobRequest(BaseModel):
     format: Literal["mp4", "mp3"]
     start: float = Field(0, ge=0, allow_inf_nan=False)
     end: float | None = Field(None, ge=0, allow_inf_nan=False)
+    only_session: bool = False
 
 
 class PreviewRequest(BaseModel):
     url: str = Field(max_length=2000)
+    only_session: bool = False
+
+
+class SessionPermission(BaseModel):
+    allowed: bool
 
 
 def get_job(job_id: str) -> Job:
@@ -571,7 +965,7 @@ def create_job(request: JobRequest) -> dict:
             raise HTTPException(429, "Há muitos downloads em andamento. Tente em alguns minutos.")
         job_id = uuid.uuid4().hex
         job = jobs[job_id] = Job(
-            job_id, url, request.format, work_dir / job_id, request.start, request.end
+            job_id, url, request.format, work_dir / job_id, request.start, request.end, request.only_session
         )
     executor.submit(run_job, job)
     return job.public()
@@ -591,19 +985,37 @@ def read_file(job_id: str) -> FileResponse:
     return FileResponse(job.file, filename=job.file.name, media_type=media_type)
 
 
+@app.get("/api/browser-session")
+def read_permission() -> dict:
+    return {"allowed": browser_session_allowed()}
+
+
+@app.put("/api/browser-session")
+def change_permission(permission: SessionPermission) -> dict:
+    try:
+        allow_browser_session(permission.allowed)
+    except OSError:
+        log.exception("Falha ao guardar a permissão")
+        raise HTTPException(500, "Não foi possível guardar a sua resposta.")
+    closed = [] if permission.allowed else close_session_previews()
+    return read_permission() | {"closed_previews": closed}
+
+
 @app.post("/api/previews", status_code=201)
-def create_preview(request: PreviewRequest) -> dict:
+def create_preview(request: PreviewRequest):
     try:
         url = normalize_url(request.url)
-        preview, info = open_preview(url)
+        preview, info = open_preview(url, request.only_session)
     except UserError as exc:
         raise HTTPException(400, str(exc))
-    except DownloadError as exc:
+    except YoutubeDLError as exc:
         log.warning("Prévia: %s", exc)
         if "format is not available" in str(exc).lower():
             # O vídeo existe e pode ser baixado; só não há versão que o navegador toque.
             return {"id": "", "duration": None, "tracks": []}
-        raise HTTPException(502, friendly_error(str(exc), url))
+        return JSONResponse(status_code=502, content={
+            "detail": friendly_error(str(exc), url), "ask_browsers": browsers_to_ask(str(exc), url),
+        })
     preview_id = uuid.uuid4().hex
     with previews_lock:
         previews[preview_id] = preview
@@ -620,7 +1032,23 @@ def read_preview(preview_id: str, kind: str, range_header: str = Header("bytes=0
     if wanted is None:
         raise HTTPException(416, "Intervalo inválido.")
     start, end = int(wanted[1]), int(wanted[2]) if wanted[2] else None
-    return read_media(preview, preview.tracks[kind], start, end)
+    try:
+        return read_media(preview, preview.tracks[kind], start, end)
+    except HTTPException as exc:
+        if exc.status_code != 502:
+            raise
+        first_error = exc
+    # O link do googlevideo pode recusar um trecho mesmo com a consulta ainda válida.
+    # Renova os links uma vez (outro cliente, se for preciso) e tenta o mesmo bloco de novo.
+    try:
+        refresh_preview(preview)
+    except Exception as exc:
+        log.warning("Prévia: não foi possível renovar os links: %s", exc)
+        raise first_error
+    track = preview.tracks.get(kind)
+    if track is None:
+        raise HTTPException(404, "Essa prévia expirou.")
+    return read_media(preview, track, start, end)
 
 
 app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
