@@ -1,8 +1,8 @@
 """Mantém o yt-dlp atualizado dentro do .exe, sem precisar gerar um programa novo.
 
-O .exe leva uma cópia do yt-dlp. Ao abrir, procura uma versão mais nova no PyPI,
-confere o hash do arquivo e a guarda na pasta do programa. Se algo der errado,
-continua com a cópia que já tem.
+O .exe leva uma cópia do yt-dlp. Depois de abrir, procura uma versão mais nova no
+PyPI, confere o hash do arquivo e a guarda na pasta do programa, para a próxima
+abertura. Se algo der errado, continua com a cópia que já tem.
 """
 
 import hashlib
@@ -19,6 +19,7 @@ import zipfile
 from pathlib import Path
 
 CHECK_EVERY_S = 6 * 60 * 60
+TOO_OLD_S = 14 * 24 * 60 * 60  # sem abrir há tanto tempo, o yt-dlp guardado pode já não funcionar
 TIMEOUT_S = 6
 MODULES = ("yt_dlp", "yt_dlp_ejs")
 
@@ -75,19 +76,29 @@ def installed(store: Path) -> list[Path]:
     return sorted(folders, key=lambda p: version_key(p.name), reverse=True)
 
 
+def update(bundled: Path, store: Path, every: float = CHECK_EVERY_S) -> None:
+    """Guarda a versão mais nova, se a última procura já passou do prazo."""
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        stamp = store / "ultima-verificacao"
+        if stamp.exists() and time.time() - stamp.stat().st_mtime <= every:
+            return
+        for partial in store.glob("parcial-*"):  # de uma atualização interrompida
+            if time.time() - partial.stat().st_mtime > CHECK_EVERY_S:
+                shutil.rmtree(partial, ignore_errors=True)
+        newest = max([bundled_version(bundled), *(p.name for p in installed(store))], key=version_key)
+        install_latest(store, newest)
+        stamp.touch()
+    except Exception as exc:
+        log.warning("Não foi possível atualizar o yt-dlp: %s", exc)
+
+
 def activate(bundled: Path, store: Path) -> str:
     """Deixa importável o yt-dlp mais novo que funcionar e devolve a versão."""
     base = bundled_version(bundled)
     candidates = []
-    try:
-        store.mkdir(parents=True, exist_ok=True)
-        stamp = store / "ultima-verificacao"
-        if not stamp.exists() or time.time() - stamp.stat().st_mtime > CHECK_EVERY_S:
-            newest = max([base, *(p.name for p in installed(store))], key=version_key)
-            install_latest(store, newest)
-            stamp.touch()
-    except Exception as exc:
-        log.warning("Não foi possível atualizar o yt-dlp: %s", exc)
+    # Só faz a pessoa esperar no primeiro uso ou depois de muito tempo; no dia a dia, a procura vem depois.
+    update(bundled, store, every=TOO_OLD_S)
     try:
         candidates = [p for p in installed(store) if version_key(p.name) > version_key(base)]
     except OSError:

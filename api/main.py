@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -34,6 +33,9 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import DownloadError, YoutubeDLError, download_range_func
 from yt_dlp.version import __version__ as YTDLP_VERSION
 
+# Só para escolher formatos já baixados na consulta; não deve ser alcançado por troca de YoutubeDL nos testes.
+_SelectorYoutubeDL = YoutubeDL
+
 SITE_DIR = Path(__file__).resolve().parent.parent / "ui"
 MAX_DURATION_S = 2 * 60 * 60
 MAX_ACTIVE_JOBS = 10
@@ -59,7 +61,11 @@ YOUTUBE_CLIENTS = [
     ["visionos"],              # app da Apple Vision
     ["ios_producer"],          # app de produção do iOS
     ["web_embedded"],          # player incorporado em outros sites
-    ["android_vr"],            # último recurso: só o formato junto, em resolução menor
+    ["android_vr"],            # só o formato junto, em resolução menor
+    ["tv_downgraded"],         # outra versão do app de TV
+    ["tv_simply"],             # TV simples, devolve o formato junto
+    ["web_music"],             # player de música, também devolve o formato junto
+    ["mweb"],                  # site móvel
 ]
 # Com a sessão do navegador, clientes que aceitam cookies e devolvem a melhor qualidade.
 YOUTUBE_COOKIE_CLIENTS = ["default", "-visionos", "web_embedded"]
@@ -95,6 +101,7 @@ RETRYABLE_ERRORS = (
     "failed to resolve",
     "player response",
     "preview track unavailable",
+    "only images are available",
 )
 # Erros de verdade sobre o vídeo: não adianta trocar de cliente ou de sessão.
 PERMANENT_ERRORS = (
@@ -120,6 +127,15 @@ REFUSAL_ERRORS = (
     "rate-limit",
     "rate limit",
     "ip address is blocked",
+    "format is not available",
+    "only images are available",
+    "no video formats found",
+    "no formats found",
+)
+NO_MEDIA_ERRORS = (
+    "only images are available",
+    "no video formats found",
+    "no formats found",
 )
 COOKIE_ERRORS = (
     "failed to decrypt",
@@ -148,13 +164,15 @@ log = logging.getLogger("uvicorn.error")
 
 def deno_path() -> str:
     """O YouTube exige um runtime de JavaScript para liberar os formatos."""
-    if getattr(sys, "frozen", False):
-        return str(Path(sys._MEIPASS) / "bin" / "deno.exe")
-    return deno.find_deno_bin()
+    return os.environ.get("EASYDL_DENO") or deno.find_deno_bin()
 
 
 class UserError(Exception):
     """Erro cuja mensagem pode ser mostrada a quem usa o site."""
+
+
+class PreviewUnsupported(Exception):
+    """Não dá para escolher o que tocar, mas o download não depende disso."""
 
 
 @dataclass(frozen=True)
@@ -372,6 +390,12 @@ def is_cookie_error(message: str) -> bool:
     return any(term in text for term in COOKIE_ERRORS)
 
 
+def is_no_media_error(message: str) -> bool:
+    """O YouTube respondeu só com imagens (ou nenhum formato), sem áudio nem vídeo."""
+    text = message.lower()
+    return any(term in text for term in NO_MEDIA_ERRORS)
+
+
 def youtube_url(host: str, path: list[str], query: str) -> str | None:
     video_id = ""
     if host == "youtu.be":
@@ -534,6 +558,8 @@ def friendly_error(message: str, url: str) -> str:
         return f"O {site} bloqueou o acesso por um tempo. Espere alguns minutos e tente de novo."
     if has("http error 403"):
         return f"O {site} recusou o download. Tente de novo em alguns instantes."
+    if has("format is not available", "only images are available", "no video formats found", "no formats found"):
+        return f"O {site} não liberou as versões deste vídeo agora. Pode ser um bloqueio temporário: espere alguns minutos e tente de novo."
     if has("confirm your age", "age-restricted"):
         return "Esse vídeo tem restrição de idade e não pode ser baixado aqui."
     if has("no video in this post"):
@@ -609,6 +635,26 @@ def preview_selector() -> str:
         f"w{web}[height>=240]{H264}[format_id!=download]/w{web}[ext=mp4][format_id!=download]"
         f"/{video}+wa[format_note*=original]{audio}/{video}+wa{audio}/{video}/wa{audio}"
     )
+
+
+def preview_tracks_from_formats(formats: list[dict]) -> list[dict]:
+    """Aplica o seletor da prévia aos formatos já consultados, sem acessar o site de novo."""
+    videos = [f for f in formats if f.get("vcodec") != "none"]
+    audios = [f for f in formats if f.get("acodec") != "none"]
+    try:
+        with _SelectorYoutubeDL({"quiet": True, "no_warnings": True}) as chooser:
+            chosen = list(chooser.build_format_selector(preview_selector())({
+                "formats": formats,
+                "has_merged_format": any(f in audios for f in videos),
+                "incomplete_formats": not videos or not audios,
+            }))
+    except Exception as exc:
+        # O programa atualiza o yt-dlp sozinho, e uma versão nova pode mudar como se escolhe o formato.
+        raise PreviewUnsupported("o yt-dlp mudou a escolha de formatos") from exc
+    tracks: list[dict] = []
+    for fmt in chosen:
+        tracks.extend(fmt.get("requested_formats") or [fmt])
+    return tracks
 
 
 def clip_options(job: Job) -> dict:
@@ -742,20 +788,33 @@ def open_preview(url: str, only_session: bool = False) -> tuple[Preview, dict]:
     job = Job("", url, "mp4", Path())
     profiles = access_profiles(url, only_session)
     meaningful_error: YoutubeDLError | None = None
+    unplayable = False
     for index, profile in enumerate(profiles):
         options = ydl_options(job, profile)
         # Vídeos longos podem: o limite vale para o trecho, que ainda vai ser escolhido.
-        options |= {"format": preview_selector(), "match_filter": video_filter(job, limit_duration=False)}
+        # Pede todos os formatos: um seletor que não casa vira "sem versão" em vez de "só imagens".
+        options |= {"format": "all", "match_filter": video_filter(job, limit_duration=False)}
         ydl = None
         try:
             ydl = YoutubeDL(options)
             info = ydl.extract_info(url, download=False) or {}
             if "entries" in info:
                 info = next((entry for entry in info["entries"] if entry), {})
-            formats = info.get("requested_formats") or ([info] if info.get("url") else [])
-            if not formats:
-                raise UserError("Esse post não tem vídeo.")
-            tracks = {"audio" if f.get("vcodec") == "none" else "video": f for f in formats}
+            formats = info.get("formats") or []
+            if not formats and info.get("url"):
+                # Resposta já no formato escolhido (posts de mídia única, ou um teste).
+                chosen = [info]
+            else:
+                if not formats:
+                    raise UserError("Esse post não tem vídeo.")
+                has_media = any(f.get("vcodec") != "none" or f.get("acodec") != "none" for f in formats)
+                if not has_media:
+                    raise DownloadError("Only images are available for download")
+                chosen = preview_tracks_from_formats(formats)
+                if not chosen:
+                    unplayable = True
+                    raise DownloadError("Requested format is not available")
+            tracks = {"audio" if f.get("vcodec") == "none" else "video": f for f in chosen}
             # O formato pode ser listado e ainda assim o link devolver 403 (acontece no
             # formato 18 do tv_samsung em vídeos normais). Um pedido de 2 bytes confirma
             # que dá para tocar antes de fechar a prévia; se falhar, tenta o próximo cliente.
@@ -775,7 +834,11 @@ def open_preview(url: str, only_session: bool = False) -> tuple[Preview, dict]:
             if not is_cookie_error(message):
                 meaningful_error = exc
             if index == len(profiles) - 1:
-                raise meaningful_error or exc
+                error = meaningful_error or exc
+                if unplayable and is_no_media_error(str(error)):
+                    # Algum cliente listou formatos de verdade, só nenhum que o navegador toque.
+                    raise DownloadError("Requested format is not available")
+                raise error
             log.warning(
                 "Prévia: tentativa %d (%s) recusada; tentando de novo: %s",
                 index + 1, profile.name, message.splitlines()[0][:200],
@@ -1061,13 +1124,17 @@ def create_preview(request: PreviewRequest):
         preview, info = open_preview(url, request.only_session)
     except UserError as exc:
         raise HTTPException(400, str(exc))
+    except PreviewUnsupported:
+        log.exception("Prévia indisponível")
+        return {"id": "", "duration": None, "tracks": []}
     except YoutubeDLError as exc:
         log.warning("Prévia: %s", exc)
-        if "format is not available" in str(exc).lower():
-            # O vídeo existe e pode ser baixado; só não há versão que o navegador toque.
+        message = str(exc)
+        if "format is not available" in message.lower() and not is_no_media_error(message):
+            # O vídeo tem formatos, mas nenhum que o navegador toque; o download ainda funciona.
             return {"id": "", "duration": None, "tracks": []}
         return JSONResponse(status_code=502, content={
-            "detail": friendly_error(str(exc), url), "ask_browsers": browsers_to_ask(str(exc), url),
+            "detail": friendly_error(message, url), "ask_browsers": browsers_to_ask(message, url),
         })
     preview_id = uuid.uuid4().hex
     with previews_lock:

@@ -1,12 +1,14 @@
 import hashlib
 import io
 import json
+import os
 import sys
+import time
 import zipfile
 
 import pytest
 
-from desktop import updater
+from desktop import bundle, updater
 
 
 def wheel(files):
@@ -164,3 +166,77 @@ def test_damaged_settings_use_downloads(bridge):
     for text in ("{quebrado", "[]", "null", '{"pasta": 5}'):
         bridge._settings.path.write_text(text, encoding="utf-8")
         assert bridge.folder()["default"]
+
+
+def test_recent_check_does_not_delay_opening(pypi):
+    """No dia a dia a abertura não espera a internet; a versão nova fica para a próxima."""
+    publish, bundled, store = pypi
+    publish()
+    store.mkdir()
+    stamp = store / "ultima-verificacao"
+    stamp.touch()
+    os.utime(stamp, (time.time() - updater.CHECK_EVERY_S - 60,) * 2)
+    assert updater.activate(bundled, store) == "2026.1.1"
+    assert not (store / "2030.1.2").exists()
+    updater.update(bundled, store)
+    assert (store / "2030.1.2").is_dir()
+
+
+def test_waits_for_the_update_after_a_long_time(pypi):
+    publish, bundled, store = pypi
+    publish()
+    store.mkdir()
+    stamp = store / "ultima-verificacao"
+    stamp.touch()
+    os.utime(stamp, (time.time() - updater.TOO_OLD_S - 60,) * 2)
+    assert updater.activate(bundled, store) == "2030.1.2"
+
+
+def test_failed_check_is_tried_again(pypi, monkeypatch):
+    _, bundled, store = pypi
+    monkeypatch.setattr(updater, "fetch", lambda url: 1 / 0)
+    updater.update(bundled, store)
+    assert not (store / "ultima-verificacao").exists()
+
+
+TOOLS = wheel({"ffmpeg.exe": "ffmpeg", "deno.exe": "deno!", "ytdlp/yt_dlp/version.py": "x"})
+
+
+def test_tools_are_extracted_only_once(tmp_path):
+    reads = []
+
+    def read():
+        reads.append(1)
+        return TOOLS
+
+    for _ in range(2):
+        folder = bundle.Tools(tmp_path, "a1").prepare(read)
+    assert (folder / "deno.exe").read_text() == "deno!"
+    assert (folder / "ytdlp" / "yt_dlp" / "version.py").exists()
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("damage", [
+    lambda folder: (folder / "ffmpeg.exe").unlink(),
+    lambda folder: (folder / "deno.exe").write_text("de"),
+    lambda folder: (folder / bundle.DONE).unlink(),
+    lambda folder: (folder / bundle.DONE).write_text(""),
+])
+def test_damaged_tools_are_repaired(tmp_path, damage):
+    folder = bundle.Tools(tmp_path, "a1").prepare(lambda: TOOLS)
+    damage(folder)
+    bundle.Tools(tmp_path, "a1").prepare(lambda: TOOLS)
+    assert (folder / "ffmpeg.exe").read_text() == "ffmpeg"
+    assert (folder / "deno.exe").read_text() == "deno!"
+    assert bundle.is_ready(folder)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="o bloqueio de pasta em uso é do Windows")
+def test_removes_old_tools_unless_open(tmp_path):
+    closed, still_open, current = (bundle.Tools(tmp_path, name) for name in ("velha", "aberta", "atual"))
+    for tools in (closed, still_open, current):
+        tools.prepare(lambda: TOOLS)
+    closed._mark.close()
+    current.remove_others()
+    assert {p.name for p in tmp_path.iterdir()} == {"aberta", "atual"}
+    assert bundle.is_ready(still_open.folder)

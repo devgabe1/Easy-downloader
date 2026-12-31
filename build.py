@@ -1,12 +1,15 @@
 """Gera dist/EasyDownloader.exe. Uso: .venv\\Scripts\\python.exe build.py"""
 
 import compileall
+import hashlib
 import importlib.util
 import py_compile
 import shutil
+import zipfile
 from pathlib import Path
 
 import deno
+import imageio_ffmpeg
 import PyInstaller.__main__
 from PIL import Image, ImageDraw
 
@@ -14,19 +17,34 @@ ROOT = Path(__file__).resolve().parent
 STAGE = ROOT / "build" / "stage"
 
 
+def pack(tools: Path) -> None:
+    """Junta as ferramentas num zip, que desktop/bundle.py extrai só no primeiro uso."""
+    target = STAGE / "ferramentas.zip"
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as output:
+        for path in sorted(p for p in tools.rglob("*") if p.is_file()):
+            # Data fixa: com as mesmas ferramentas, o programa novo aproveita as já extraídas.
+            item = zipfile.ZipInfo(path.relative_to(tools).as_posix())
+            item.compress_type = zipfile.ZIP_DEFLATED
+            output.writestr(item, path.read_bytes(), compresslevel=9)
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()[:16]
+    (STAGE / "ferramentas.txt").write_text(digest, encoding="utf-8")
+
+
 def main() -> None:
     shutil.rmtree(STAGE, ignore_errors=True)
-    (STAGE / "bin").mkdir(parents=True)
+    tools = STAGE / "ferramentas"
 
     # O yt-dlp vai como pasta comum, e não dentro do pacote, para poder ser trocado por um mais novo.
     for name in ("yt_dlp", "yt_dlp_ejs"):
         source = Path(importlib.util.find_spec(name).origin).parent
-        shutil.copytree(source, STAGE / "ytdlp" / name, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(source, tools / "ytdlp" / name, ignore=shutil.ignore_patterns("__pycache__"))
     compileall.compile_dir(
-        STAGE / "ytdlp", quiet=1, workers=0, stripdir=str(STAGE),
+        tools / "ytdlp", quiet=1, workers=0, stripdir=str(tools),
         invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
     )
-    shutil.copy2(deno.find_deno_bin(), STAGE / "bin" / "deno.exe")
+    shutil.copy2(deno.find_deno_bin(), tools / "deno.exe")
+    shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), tools / "ffmpeg.exe")
+    pack(tools)
 
     icon = Image.new("RGBA", (256, 256))
     draw = ImageDraw.Draw(icon)

@@ -13,14 +13,20 @@ def is_ytdlp(name):
 a = Analysis(
     ["desktop/app.py"],
     pathex=["."],
-    datas=[("ui", "ui"), ("build/stage/ytdlp", "ytdlp")],
-    binaries=[("build/stage/bin/deno.exe", "bin")],
+    datas=[("ui", "ui"), ("build/stage/ferramentas.txt", ".")],
     hiddenimports=["api.main", "yt_dlp", "yt_dlp_ejs", *stdlib],
     excludes=["tkinter", "pytest", "PIL", "numpy"],
 )
-# Estes ficam só na pasta "ytdlp"; ver desktop/updater.py.
+
+
+def is_tool(name):
+    return is_ytdlp(name) or name.replace("\\", "/").startswith("imageio_ffmpeg/binaries/ffmpeg")
+
+
+# Estes vão no zip de ferramentas, extraído só no primeiro uso; ver desktop/bundle.py.
 a.pure = [x for x in a.pure if not is_ytdlp(x[0])]
-a.datas = [x for x in a.datas if not is_ytdlp(x[0])]
+a.binaries = [x for x in a.binaries if not is_tool(x[0])]
+a.datas = [x for x in a.datas if not is_tool(x[0])]
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, a.binaries, a.datas, name="EasyDownloader", console=False, upx=False,
-          icon="build/stage/icon.ico")
+          icon="build/stage/icon.ico", resources=["build/stage/ferramentas.zip,FERRAMENTAS,ZIP"])

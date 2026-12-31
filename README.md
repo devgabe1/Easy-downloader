@@ -34,6 +34,12 @@ Se foi a sessão do navegador, a próxima consulta ainda faz a primeira tentativ
 vai direto para essa sessão, sem perguntar de novo — a permissão já está concedida.
 Se o último método foi um cliente anônimo, a sequência normal de tentativas continua valendo.
 
+Às vezes o YouTube responde só com imagens (storyboards), sem nenhum formato de áudio ou vídeo.
+Nesse caso o programa tenta outros clientes e, se nenhum liberar o vídeo, avisa que o YouTube não
+liberou as versões **agora** (pode ser um bloqueio temporário) — não diz que o vídeo não existe.
+A prévia só mostra "Este vídeo não tem uma versão que toque aqui" quando o vídeo tem formatos de
+verdade, mas nenhum que o navegador consiga tocar; aí o download pelos tempos escritos ainda funciona.
+
 Para fornecer sua própria sessão, salve um arquivo `cookies.txt` (formato Netscape, exportado por extensão de navegador)
 em `%LOCALAPPDATA%\EasyDownloader\cookies.txt` ou aponte o caminho na variável `EASYDL_COOKIES`. Ele é tentado antes dos clientes anônimos.
 Para escolher o navegador, use `EASYDL_COOKIES_FROM_BROWSER="firefox"` ou `EASYDL_COOKIES_FROM_BROWSER="chrome:Profile 1"`.

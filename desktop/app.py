@@ -14,12 +14,13 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-import uvicorn
 import webview
 
-from desktop import updater
+from desktop import bundle, updater
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "EasyDownloader"
+YTDLP_STORE = DATA_DIR / "ytdlp"
+FROZEN = getattr(sys, "frozen", False)
 FROZEN_DIR = Path(getattr(sys, "_MEIPASS", ""))
 SHUTDOWN_WAIT_S = 20
 
@@ -175,28 +176,62 @@ def setup_logging() -> None:
 
 class Program:
     def __init__(self) -> None:
-        self.server: uvicorn.Server | None = None
+        self.server = None
         self.thread: threading.Thread | None = None
+        self.tools: bundle.Tools | None = None
+        if FROZEN:
+            build_id = (FROZEN_DIR / "ferramentas.txt").read_text(encoding="utf-8").strip()
+            self.tools = bundle.Tools(DATA_DIR / "ferramentas", build_id)
+        self.first_use = self.tools is not None and not bundle.is_ready(self.tools.folder)
+        self.port = 0
+        self.error: Exception | None = None
+        # Começa já, enquanto o Windows monta a janela.
+        self.loading = threading.Thread(target=self.load, daemon=True)
+        self.loading.start()
+
+    def load(self) -> None:
+        try:
+            self.start_server()
+        except Exception as exc:
+            self.error = exc
+
+    def start_server(self) -> None:
+        if self.tools:
+            folder = self.tools.prepare()
+            os.environ["EASYDL_DENO"] = str(folder / "deno.exe")
+            os.environ["IMAGEIO_FFMPEG_EXE"] = str(folder / "ffmpeg.exe")
+            log.info("yt-dlp %s", updater.activate(folder / "ytdlp", YTDLP_STORE))
+        import uvicorn
+
+        from api import main
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.port = listener.getsockname()[1]
+        self.server = uvicorn.Server(uvicorn.Config(main.app, log_config=None, ws="none"))
+        self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [listener]}, daemon=True)
+        self.thread.start()
+        while not self.server.started:
+            if not self.thread.is_alive():
+                raise RuntimeError("a API não iniciou")
+            time.sleep(0.01)
+
+    def after_opening(self) -> None:
+        """O que pode esperar a janela aparecer."""
+        from api import main
+
+        main.warm_up()
+        if self.tools:
+            self.tools.remove_others()
+            updater.update(self.tools.folder / "ytdlp", YTDLP_STORE)
 
     def boot(self, window) -> None:
         try:
-            if getattr(sys, "frozen", False):
-                version = updater.activate(FROZEN_DIR / "ytdlp", DATA_DIR / "ytdlp")
-                log.info("yt-dlp %s", version)
-            from api import main
-
-            listener = socket.create_server(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-            self.server = uvicorn.Server(uvicorn.Config(main.app, log_config=None))
-            self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [listener]}, daemon=True)
-            self.thread.start()
-            while not self.server.started:
-                if not self.thread.is_alive():
-                    raise RuntimeError("a API não iniciou")
-                time.sleep(0.05)
-            log.info("Pronto na porta %d", port)
-            window.load_url(f"http://127.0.0.1:{port}/")
-            threading.Thread(target=main.warm_up, daemon=True).start()
+            self.loading.join()
+            if self.error:
+                raise self.error
+            log.info("Pronto na porta %d", self.port)
+            window.load_url(f"http://127.0.0.1:{self.port}/")
+            threading.Thread(target=self.after_opening, daemon=True).start()
         except Exception:
             log.exception("Falha ao abrir")
             window.load_html(PAGE.format(f"Não foi possível abrir o programa. Detalhes em {DATA_DIR / 'log.txt'}"))
@@ -212,8 +247,9 @@ def main() -> None:
     setup_logging()
     program = Program()
     bridge = Bridge(Settings(DATA_DIR / "config.json"))
+    message = "Preparando o primeiro uso…" if program.first_use else "Abrindo…"
     window = webview.create_window(
-        "Easy Downloader", html=PAGE.format("Abrindo…"), js_api=bridge,
+        "Easy Downloader", html=PAGE.format(message), js_api=bridge,
         width=1000, height=min(820, webview.screens[0].height - 60), min_size=(380, 560), background_color="#e3e8f1",
     )
     bridge._window = window

@@ -352,6 +352,134 @@ def test_preview_format(monkeypatch, formats, expected):
     assert {kind: track["format_id"] for kind, track in preview.tracks.items()} == expected
 
 
+def test_preview_skips_storyboards_and_tries_the_next_client(client, monkeypatch):
+    calls = []
+
+    class StoryThenMedia(FakeYDL):
+        def extract_info(self, url, download):
+            calls.append(self.options["extractor_args"]["youtube"]["player_client"])
+            if len(calls) == 1:
+                return {"id": "1", "title": "Vídeo", "duration": 20, "formats": [
+                    {"format_id": "sb0", "url": "https://exemplo.test/sb", "ext": "mhtml",
+                     "protocol": "mhtml", "vcodec": "none", "acodec": "none", "format_note": "storyboard"},
+                ]}
+            formats = [
+                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4", "protocol": "https",
+                 "vcodec": "avc1.64", "acodec": "none", "height": 360},
+                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a", "protocol": "https",
+                 "vcodec": "none", "acodec": "mp4a.40.2"},
+            ]
+            return {"id": "1", "title": "Vídeo", "duration": 20, "formats": formats}
+
+    monkeypatch.setattr(main, "YoutubeDL", StoryThenMedia)
+    response = client.post("/api/previews", json={"url": CANONICAL})
+    assert response.status_code == 201
+    assert response.json()["tracks"] == ["audio", "video"]
+    assert len(calls) == 2 and calls[0] != calls[1]
+    assert main.last_youtube_method.clients == main.YOUTUBE_CLIENTS[1]
+
+
+def test_preview_only_storyboards_is_reported_as_a_temporary_block(client, monkeypatch):
+    monkeypatch.setattr(main, "browser_cookie_sources", lambda: [("firefox",)])
+    calls = []
+
+    class OnlyStoryboards(FakeYDL):
+        def extract_info(self, url, download):
+            calls.append(url)
+            return {"id": "1", "title": "Vídeo", "duration": 20, "formats": [
+                {"format_id": "sb0", "url": "https://exemplo.test/sb", "ext": "mhtml",
+                 "protocol": "mhtml", "vcodec": "none", "acodec": "none", "format_note": "storyboard"},
+            ]}
+
+    monkeypatch.setattr(main, "YoutubeDL", OnlyStoryboards)
+    response = client.post("/api/previews", json={"url": CANONICAL})
+    assert response.status_code == 502
+    assert "não liberou" in response.json()["detail"]
+    assert "não está disponível" not in response.json()["detail"]
+    assert response.json()["ask_browsers"] == ["Firefox"]
+    assert len(calls) == len(main.YOUTUBE_CLIENTS)
+    assert main.last_youtube_method is None
+
+
+def test_preview_with_real_but_unplayable_formats_still_offers_manual_times(client, monkeypatch):
+    calls = []
+
+    class OnlyHls(FakeYDL):
+        def extract_info(self, url, download):
+            calls.append(url)
+            return {"id": "1", "title": "Vídeo", "duration": 20, "formats": [
+                {"format_id": "hls", "url": "https://exemplo.test/master.m3u8", "ext": "mp4",
+                 "protocol": "m3u8_native", "vcodec": "avc1.64", "acodec": "mp4a.40.2", "height": 360},
+            ]}
+
+    monkeypatch.setattr(main, "YoutubeDL", OnlyHls)
+    response = client.post("/api/previews", json={"url": CANONICAL})
+    assert response.status_code == 201 and response.json()["tracks"] == []
+    assert len(calls) == len(main.YOUTUBE_CLIENTS)
+    assert main.last_youtube_method is None
+
+
+def test_preview_unplayable_formats_win_over_later_storyboards(client, monkeypatch):
+    calls = []
+
+    class HlsThenStoryboards(FakeYDL):
+        def extract_info(self, url, download):
+            calls.append(url)
+            hls = {"format_id": "hls", "url": "https://exemplo.test/master.m3u8", "ext": "mp4",
+                   "protocol": "m3u8_native", "vcodec": "avc1.64", "acodec": "mp4a.40.2", "height": 360}
+            storyboard = {"format_id": "sb0", "url": "https://exemplo.test/sb", "ext": "mhtml",
+                          "protocol": "mhtml", "vcodec": "none", "acodec": "none"}
+            return {"id": "1", "title": "Vídeo", "duration": 20, "formats": [hls if len(calls) == 1 else storyboard]}
+
+    monkeypatch.setattr(main, "YoutubeDL", HlsThenStoryboards)
+    response = client.post("/api/previews", json={"url": CANONICAL})
+    assert response.status_code == 201 and response.json()["tracks"] == []
+
+
+def test_preview_survives_a_change_in_ytdlp_format_selection(client, monkeypatch):
+    """O yt-dlp é atualizado sozinho: a prévia pode faltar, mas os tempos escritos continuam valendo."""
+    calls = []
+
+    class Media(FakeYDL):
+        def extract_info(self, url, download):
+            calls.append(url)
+            return {"id": "1", "title": "Vídeo", "duration": 20, "formats": [
+                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4", "protocol": "https",
+                 "vcodec": "avc1.64", "acodec": "mp4a.40.2", "height": 360}]}
+
+    monkeypatch.setattr(main, "YoutubeDL", Media)
+    monkeypatch.delattr(main._SelectorYoutubeDL, "build_format_selector")
+    response = client.post("/api/previews", json={"url": CANONICAL})
+    assert response.status_code == 201 and response.json()["tracks"] == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("message", [
+    "ERROR: [youtube] x: Requested format is not available. Use --list-formats",
+    "Only images are available for download",
+    "ERROR: [youtube] x: No video formats found",
+])
+def test_unreleased_formats_are_not_reported_as_a_removed_video(message):
+    text = main.friendly_error(message, CANONICAL)
+    assert "não liberou" in text
+    assert "não está disponível" not in text
+
+
+def test_download_with_only_unreleased_formats_explains_and_asks_for_session(client, monkeypatch):
+    monkeypatch.setattr(main, "browser_cookie_sources", lambda: [("firefox",)])
+
+    class NoFormats(FakeYDL):
+        def extract_info(self, url, download):
+            raise main.DownloadError("ERROR: [youtube] x: Requested format is not available. Use --list-formats")
+
+    monkeypatch.setattr(main, "YoutubeDL", NoFormats)
+    job_id = client.post("/api/jobs", json={"url": CANONICAL, "format": "mp3"}).json()["id"]
+    job = wait(client, job_id)
+    assert job["status"] == "error"
+    assert "não liberou" in job["error"] and "não está disponível" not in job["error"]
+    assert job["ask_browsers"] == ["Firefox"]
+
+
 def test_probe_track_checks_start_middle_and_end_with_track_headers(monkeypatch):
     monkeypatch.setattr(main, "probe_track", REAL_PROBE_TRACK)
     requests = []
@@ -448,9 +576,9 @@ def test_preview_retries_when_track_link_is_forbidden(client, monkeypatch):
         def extract_info(self, url, download):
             calls.append(self.options["extractor_args"]["youtube"]["player_client"])
             formats = [
-                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4",
+                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4", "protocol": "https",
                  "vcodec": "avc1.64", "acodec": "none", "height": 360},
-                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a",
+                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a", "protocol": "https",
                  "vcodec": "none", "acodec": "mp4a.40.2"},
             ]
             return {"id": "1", "title": "Vídeo", "duration": 20,
@@ -757,9 +885,9 @@ def test_preview_records_the_anonymous_method_that_worked(client, monkeypatch):
     class PreviewYDL(FakeYDL):
         def extract_info(self, url, download):
             formats = [
-                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4",
+                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4", "protocol": "https",
                  "vcodec": "avc1.64", "acodec": "none", "height": 360},
-                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a",
+                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a", "protocol": "https",
                  "vcodec": "none", "acodec": "mp4a.40.2"},
             ]
             return {"id": "1", "title": "Vídeo", "duration": 20,
@@ -811,9 +939,9 @@ def test_preview_after_cookie_success_tries_first_client_then_cookies(client, mo
             if cookies is None:
                 raise main.DownloadError("ERROR: [youtube] x: Sign in to confirm you're not a bot")
             formats = [
-                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4",
+                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4", "protocol": "https",
                  "vcodec": "avc1.64", "acodec": "none", "height": 360},
-                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a",
+                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a", "protocol": "https",
                  "vcodec": "none", "acodec": "mp4a.40.2"},
             ]
             return {"id": "1", "title": "Vídeo", "duration": 20,
@@ -857,9 +985,9 @@ def test_preview_retries_bot_check_with_another_client(client, monkeypatch):
             if len(calls) == 1:
                 raise main.DownloadError("ERROR: [youtube] x: Sign in to confirm you're not a bot")
             formats = [
-                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4",
+                {"format_id": "v", "url": "https://exemplo.test/v.mp4", "ext": "mp4", "protocol": "https",
                  "vcodec": "avc1.64", "acodec": "none", "height": 360},
-                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a",
+                {"format_id": "a", "url": "https://exemplo.test/a.m4a", "ext": "m4a", "protocol": "https",
                  "vcodec": "none", "acodec": "mp4a.40.2"},
             ]
             return {"id": "1", "title": "Vídeo", "duration": 20,
