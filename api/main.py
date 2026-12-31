@@ -332,9 +332,7 @@ def allow_browser_session(allowed: bool) -> None:
 
 def browsers_to_ask(message: str, url: str) -> list[str]:
     """Navegadores cuja sessão ainda poderia ser tentada, se a pessoa permitir."""
-    text = message.lower()
-    refused = any(t in text for t in REFUSAL_ERRORS) and not any(t in text for t in PERMANENT_ERRORS)
-    if site_name(url) != "YouTube" or not refused or browser_session_allowed():
+    if site_name(url) != "YouTube" or not is_refusal(message) or browser_session_allowed():
         return []
     return list(dict.fromkeys(source[0].capitalize() for source in browser_cookie_sources()))
 
@@ -388,6 +386,18 @@ def is_retryable(message: str) -> bool:
 def is_cookie_error(message: str) -> bool:
     text = message.lower()
     return any(term in text for term in COOKIE_ERRORS)
+
+
+def is_refusal(message: str) -> bool:
+    """O site recusou quem pede, e não o vídeo."""
+    text = message.lower()
+    return any(t in text for t in REFUSAL_ERRORS) and not any(t in text for t in PERMANENT_ERRORS)
+
+
+def is_only_unavailable(message: str) -> bool:
+    """"Vídeo indisponível" sem dizer o motivo: durante um bloqueio, alguns clientes respondem isso para qualquer vídeo."""
+    text = message.lower()
+    return "video unavailable" in text and not any(t in text for t in PERMANENT_ERRORS if t != "video unavailable")
 
 
 def is_no_media_error(message: str) -> bool:
@@ -755,6 +765,7 @@ def download(job: Job) -> None:
     attempts: list[tuple[AccessProfile, dict | None]] = [(profiles[0], known)] if known else []
     attempts += [(profile, None) for profile in profiles]
     meaningful_error: YoutubeDLError | None = None
+    blocked = False
     for index, (profile, info) in enumerate(attempts):
         shutil.rmtree(job.folder, ignore_errors=True)
         job.folder.mkdir()
@@ -769,10 +780,12 @@ def download(job: Job) -> None:
             return
         except YoutubeDLError as exc:
             message = str(exc)
-            if not is_retryable(message):
+            doubtful = blocked and is_only_unavailable(message)
+            if not is_retryable(message) and not doubtful:
                 raise
-            if not is_cookie_error(message):
+            if not is_cookie_error(message) and not doubtful:
                 meaningful_error = exc
+            blocked = blocked or is_refusal(message)
             if index == len(attempts) - 1:
                 raise meaningful_error or exc
             log.warning(
@@ -788,6 +801,7 @@ def open_preview(url: str, only_session: bool = False) -> tuple[Preview, dict]:
     job = Job("", url, "mp4", Path())
     profiles = access_profiles(url, only_session)
     meaningful_error: YoutubeDLError | None = None
+    blocked = False
     unplayable = False
     for index, profile in enumerate(profiles):
         options = ydl_options(job, profile)
@@ -829,10 +843,12 @@ def open_preview(url: str, only_session: bool = False) -> tuple[Preview, dict]:
             if ydl is not None:
                 ydl.close()
             message = str(exc)
-            if not is_retryable(message):
+            doubtful = blocked and is_only_unavailable(message)
+            if not is_retryable(message) and not doubtful:
                 raise
-            if not is_cookie_error(message):
+            if not is_cookie_error(message) and not doubtful:
                 meaningful_error = exc
+            blocked = blocked or is_refusal(message)
             if index == len(profiles) - 1:
                 error = meaningful_error or exc
                 if unplayable and is_no_media_error(str(error)):

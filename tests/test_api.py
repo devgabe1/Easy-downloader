@@ -1365,3 +1365,59 @@ def test_opens_even_if_ytdlp_drops_the_player_cache():
     code = ("import sys; sys.modules['yt_dlp.extractor.youtube.jsc._builtin.ejs'] = None\n"
             "from api import main; assert main.app")
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+BOT_CHECK = "ERROR: [youtube] x: Sign in to confirm you're not a bot"
+UNAVAILABLE = "ERROR: [youtube] x: Video unavailable. This video is not available"
+
+
+@pytest.fixture
+def youtube_answers(client, monkeypatch):
+    """Cada cliente recebe a próxima resposta da lista (a última se repete), na prévia ou no download."""
+    monkeypatch.setattr(main, "browser_cookie_sources", lambda: [("firefox",)])
+
+    def ask(kind, *answers):
+        calls = []
+
+        class Answers(FakeYDL):
+            def extract_info(self, url, download):
+                calls.append(self.options.get("cookiesfrombrowser"))
+                raise main.DownloadError(answers[min(len(calls), len(answers)) - 1])
+
+        monkeypatch.setattr(main, "YoutubeDL", Answers)
+        if kind == "prévia":
+            body = client.post("/api/previews", json={"url": CANONICAL}).json()
+            return body["detail"], body["ask_browsers"], calls
+        job = wait(client, client.post("/api/jobs", json={"url": CANONICAL, "format": "mp4"}).json()["id"])
+        return job["error"], job["ask_browsers"], calls
+
+    return ask
+
+
+@pytest.mark.parametrize("kind", ["prévia", "download"])
+def test_unavailable_after_a_block_is_still_a_block(youtube_answers, kind):
+    error, browsers, calls = youtube_answers(kind, BOT_CHECK, UNAVAILABLE)
+    assert "bloqueou" in error
+    assert browsers == ["Firefox"]
+    assert len(calls) == len(main.YOUTUBE_CLIENTS)
+
+
+@pytest.mark.parametrize("kind", ["prévia", "download"])
+def test_unavailable_after_a_block_still_reaches_the_allowed_session(youtube_answers, kind):
+    main.allow_browser_session(True)
+    error, browsers, calls = youtube_answers(kind, BOT_CHECK, UNAVAILABLE)
+    assert calls[-1] == ("firefox",)
+    assert "bloqueou" in error and browsers == []
+
+
+@pytest.mark.parametrize("kind", ["prévia", "download"])
+@pytest.mark.parametrize("answers, tries", [
+    ([UNAVAILABLE], 1),
+    ([BOT_CHECK, "ERROR: [youtube] x: Private video. Sign in if you've been granted access"], 2),
+    ([BOT_CHECK, "ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader"], 2),
+    ([BOT_CHECK, "ERROR: [youtube] x: Sign in to confirm your age"], 2),
+])
+def test_definitive_answers_stop_right_away(youtube_answers, kind, answers, tries):
+    error, browsers, calls = youtube_answers(kind, *answers)
+    assert len(calls) == tries
+    assert "bloqueou" not in error and browsers == []
