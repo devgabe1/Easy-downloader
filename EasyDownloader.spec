@@ -13,7 +13,7 @@ def is_ytdlp(name):
 a = Analysis(
     ["desktop/app.py"],
     pathex=["."],
-    datas=[("ui", "ui"), ("build/stage/ferramentas.txt", ".")],
+    datas=[("ui", "ui"), ("build/stage/ferramentas.txt", "."), ("build/stage/versao.txt", ".")],
     hiddenimports=["api.main", "yt_dlp", "yt_dlp_ejs", *stdlib],
     excludes=["tkinter", "pytest", "PIL", "numpy"],
 )

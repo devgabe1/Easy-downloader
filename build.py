@@ -3,7 +3,9 @@
 import compileall
 import hashlib
 import importlib.util
+import os
 import py_compile
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -30,6 +32,14 @@ def pack(tools: Path) -> None:
     (STAGE / "ferramentas.txt").write_text(digest, encoding="utf-8")
 
 
+def write_version() -> None:
+    """Só o .exe publicado sabe a própria versão; o gerado à mão não procura atualização."""
+    version = os.environ.get("EASYDL_VERSION", "").removeprefix("v")
+    if version and not re.fullmatch(r"\d+(\.\d+)*", version):
+        raise SystemExit(f"EASYDL_VERSION inválida: {version}")
+    (STAGE / "versao.txt").write_text(version, encoding="utf-8")
+
+
 def main() -> None:
     shutil.rmtree(STAGE, ignore_errors=True)
     tools = STAGE / "ferramentas"
@@ -45,6 +55,7 @@ def main() -> None:
     shutil.copy2(deno.find_deno_bin(), tools / "deno.exe")
     shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), tools / "ffmpeg.exe")
     pack(tools)
+    write_version()
 
     icon = Image.new("RGBA", (256, 256))
     draw = ImageDraw.Draw(icon)

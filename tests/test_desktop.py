@@ -3,12 +3,14 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
-from desktop import bundle, updater
+from desktop import bundle, selfupdate, updater
 
 
 def wheel(files):
@@ -240,3 +242,160 @@ def test_removes_old_tools_unless_open(tmp_path):
     current.remove_others()
     assert {p.name for p in tmp_path.iterdir()} == {"aberta", "atual"}
     assert bundle.is_ready(still_open.folder)
+
+
+NEW_EXE = b"programa novo" * 1000
+
+
+class Remote(io.BytesIO):
+    def __init__(self, data, url):
+        super().__init__(data)
+        self.url = url
+
+    def geturl(self):
+        return self.url
+
+
+@pytest.fixture
+def github(monkeypatch, tmp_path):
+    """GitHub falso com a versão 1.10.0 e um programa 1.9.0 instalado."""
+    asset = {"name": "EasyDownloader.exe", "size": len(NEW_EXE), "digest": f"sha256:{hashlib.sha256(NEW_EXE).hexdigest()}",
+             "browser_download_url": selfupdate.DOWNLOAD_PREFIX + "v1.10.0/EasyDownloader.exe"}
+    release = {"tag_name": "v1.10.0", "assets": [asset]}
+    files = {"exe": NEW_EXE, "final": "https://release-assets.githubusercontent.com/x"}
+
+    def urlopen(request, timeout):
+        if request.full_url == selfupdate.LATEST_URL:
+            return Remote(json.dumps(release).encode(), request.full_url)
+        assert request.full_url == asset["browser_download_url"]
+        return Remote(files["exe"], files["final"])
+
+    monkeypatch.setattr(selfupdate.urllib.request, "urlopen", urlopen)
+    exe = tmp_path / "programa" / "Meu Downloader.exe"  # a pessoa pode ter mudado o nome
+    exe.parent.mkdir()
+    exe.write_bytes(b"programa atual")
+    return release, asset, files, exe
+
+
+def names(exe):
+    return sorted(p.name for p in exe.parent.iterdir())
+
+
+@pytest.mark.parametrize("current, offered", [
+    ("1.9.0", "1.10.0"), ("1.10.0", None), ("1.11", None), ("2.0.0", None), ("", None),
+])
+def test_offers_only_newer_versions(github, current, offered):
+    assert selfupdate.SelfUpdate(github[3], current, lambda: False).check() == offered
+
+
+def test_replaces_the_program(github):
+    *_, exe = github
+    update = selfupdate.SelfUpdate(exe, "1.9.0", lambda: False)
+    update.check()
+    update.install()
+    assert exe.read_bytes() == NEW_EXE and update.installed
+    assert len(names(exe)) == 2  # o antigo fica até a versão nova abrir
+    (exe.parent / "Meu Downloader.exe.antigo").write_text("arquivo da pessoa")
+    selfupdate.SelfUpdate(exe, "1.10.0", lambda: False).clean_up(tries=1)
+    assert names(exe) == ["Meu Downloader.exe", "Meu Downloader.exe.antigo"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda asset, files: files.update(exe=NEW_EXE[:-1]),
+    lambda asset, files: files.update(exe=NEW_EXE + b"!"),
+    lambda asset, files: files.update(exe=b"X" + NEW_EXE[1:]),
+    lambda asset, files: files.update(final="https://exemplo.test/x"),
+    lambda asset, files: files.update(final="http://release-assets.githubusercontent.com/x"),
+])
+def test_keeps_the_program_when_the_file_is_wrong(github, change):
+    _, asset, files, exe = github
+    change(asset, files)
+    update = selfupdate.SelfUpdate(exe, "1.9.0", lambda: False)
+    update.check()
+    with pytest.raises(selfupdate.UpdateError):
+        update.install()
+    assert exe.read_bytes() == b"programa atual" and names(exe) == [exe.name]
+    assert not update.installed
+
+
+@pytest.mark.parametrize("change", [
+    {"digest": None}, {"digest": "md5:1"}, {"size": 0}, {"size": 10**12}, {"name": "outro.exe"},
+    {"browser_download_url": "https://github.com/outra-pessoa/x/releases/download/v9/EasyDownloader.exe"},
+])
+def test_ignores_releases_it_cannot_verify(github, change):
+    _, asset, _, exe = github
+    asset.update(change)
+    assert selfupdate.SelfUpdate(exe, "1.9.0", lambda: False).check() is None
+
+
+def test_puts_the_program_back_if_the_swap_fails(github, monkeypatch):
+    *_, exe = github
+    update = selfupdate.SelfUpdate(exe, "1.9.0", lambda: False)
+    update.check()
+    real = os.replace
+
+    def replace(source, target):
+        if selfupdate.PARTIAL in str(source):
+            raise PermissionError("antivírus")
+        real(source, target)
+
+    monkeypatch.setattr(selfupdate.os, "replace", replace)
+    with pytest.raises(selfupdate.UpdateError):
+        update.install()
+    assert exe.read_bytes() == b"programa atual" and names(exe) == [exe.name]
+
+
+def test_update_waits_for_downloads(github, monkeypatch):
+    *_, exe = github
+    monkeypatch.setattr(selfupdate.time, "sleep", lambda s: None)
+    answers = [True, True, False]
+    seen = []
+
+    def busy():
+        seen.append((update.state["step"], exe.read_bytes()))
+        return answers.pop(0)
+
+    update = selfupdate.SelfUpdate(exe, "1.9.0", busy)
+    update.check()
+    update.install()
+    assert seen == [("waiting", b"programa atual")] * 3
+    assert exe.read_bytes() == NEW_EXE
+
+
+def test_a_finished_download_is_saved_before_updating(bridge):
+    from api import main
+    from desktop import app
+
+    main.jobs["x"].finished_at = time.monotonic()
+    assert app.has_work()
+    assert bridge.save("x")["ok"]
+    assert not app.has_work()
+
+
+def test_bridge_restarts_only_after_a_good_update(github, monkeypatch):
+    from desktop import app
+
+    _, _, files, exe = github
+    monkeypatch.setattr(app, "has_work", lambda: False)
+    bridge = app.Bridge(None, selfupdate.SelfUpdate(exe, "1.9.0", lambda: False))
+    closed = threading.Event()
+    bridge._window = SimpleNamespace(destroy=closed.set)
+    assert bridge.new_version() == "1.10.0"
+    files["exe"] = b"quebrado"
+    assert "descartado" in bridge.install_update()["error"] and not bridge._restart
+    files["exe"] = NEW_EXE
+    assert bridge.install_update() == {"ok": True}
+    assert closed.wait(3) and bridge._restart
+
+
+def test_opens_the_page_when_the_folder_is_read_only(github, monkeypatch):
+    from desktop import app
+
+    *_, exe = github
+    opened = []
+    monkeypatch.setattr(app, "is_writable", lambda folder: False)
+    monkeypatch.setattr(app.os, "startfile", opened.append, raising=False)
+    bridge = app.Bridge(None, selfupdate.SelfUpdate(exe, "1.9.0", lambda: False))
+    bridge.new_version()
+    assert not bridge.install_update()["ok"]
+    assert opened == [selfupdate.DOWNLOAD_PAGE] and exe.read_bytes() == b"programa atual"

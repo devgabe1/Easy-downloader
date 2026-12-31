@@ -161,8 +161,43 @@ async function setupFolder() {
   });
   showFolder(await desktop.folder());
 }
-if (window.pywebview?.api?.folder) setupFolder();
-else window.addEventListener("pywebviewready", setupFolder, { once: true });
+
+// Só o programa se atualiza; nada é baixado antes de clicar em "Atualizar".
+async function setupUpdate() {
+  const desktop = window.pywebview.api;
+  const version = await desktop.new_version();
+  if (!version) return;
+  const text = $("update-text"), actions = document.querySelector(".update-actions");
+  text.textContent = `A versão ${version} do programa está disponível.`;
+  $("update").hidden = false;
+  $("update-later").addEventListener("click", () => { $("update").hidden = true; });
+  $("update-now").addEventListener("click", async () => {
+    actions.hidden = true;
+    text.textContent = "Baixando a atualização…";
+    const timer = setInterval(async () => {
+      const { step, progress } = await desktop.update_state();
+      if (!actions.hidden) return;
+      if (step === "downloading") text.textContent = `Baixando a atualização… ${progress}%`;
+      if (step === "waiting") text.textContent = "Atualização pronta. O programa reabre quando os downloads terminarem.";
+    }, 400);
+    let error;
+    try {
+      ({ error } = await desktop.install_update());
+    } catch {
+      error = "Não foi possível atualizar. O programa atual continua funcionando.";
+    }
+    clearInterval(timer);
+    text.textContent = error || "Reabrindo o programa…";
+    actions.hidden = !error;
+  });
+}
+
+function setupDesktop() {
+  setupFolder();
+  setupUpdate().catch(() => {});
+}
+if (window.pywebview?.api?.folder) setupDesktop();
+else window.addEventListener("pywebviewready", setupDesktop, { once: true });
 
 // "90", "1:30", "1:30,5" ou "1:02:03" em segundos; null se estiver vazio e NaN se não for um tempo.
 function parseTime(text) {

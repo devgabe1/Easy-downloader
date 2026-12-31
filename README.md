@@ -64,7 +64,7 @@ O programa sai em `dist/EasyDownloader.exe`.
 - `ui/`: a tela do programa (HTML/CSS/JS puro)
 - `docs/`: a página de download, publicada no GitHub Pages
 - `api/main.py`: a API (FastAPI + yt-dlp + ffmpeg)
-- `desktop/`: a janela do programa e a atualização do yt-dlp
+- `desktop/`: a janela do programa, a atualização do yt-dlp e a do próprio `.exe`
 - `tests/`: testes, sem acesso à internet
 
 Não funciona com vídeos privados, stories, fotos ou o que exige login. O Instagram é o mais instável.
@@ -83,6 +83,10 @@ O MP4 prioriza H.264, que toca em qualquer aparelho e no YouTube vai até 1080p.
 
 Enviar uma tag `v*` (por exemplo, `v1.0.1`) faz o GitHub testar, gerar o `.exe` e publicá-lo em Releases.
 A página de download aponta sempre para a versão mais recente.
+
+O `.exe` publicado guarda o número da tag. Ao abrir, ele consulta a última versão no GitHub e, se houver uma mais nova,
+pergunta se pode atualizar. Só com o clique ele baixa o arquivo, confere o SHA-256 publicado, troca o próprio `.exe` e reabre.
+O `.exe` gerado à mão não tem número e não procura atualização; para testar, defina `EASYDL_VERSION` antes do `build.py`.
 
 ## Componentes de terceiros
 

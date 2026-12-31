@@ -16,13 +16,14 @@ from uuid import UUID
 
 import webview
 
-from desktop import bundle, updater
+from desktop import bundle, selfupdate, updater
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "EasyDownloader"
 YTDLP_STORE = DATA_DIR / "ytdlp"
 FROZEN = getattr(sys, "frozen", False)
 FROZEN_DIR = Path(getattr(sys, "_MEIPASS", ""))
 SHUTDOWN_WAIT_S = 20
+SAVING_S = 10  # tempo para a página guardar na pasta um download que acabou de terminar
 
 PAGE = """<!DOCTYPE html><html lang="pt-BR"><meta charset="utf-8"><body style="margin:0;height:100vh;
 display:grid;place-items:center;background:#e3e8f1;color:#1b2352;font:600 1.1rem 'Segoe UI',sans-serif;
@@ -94,8 +95,10 @@ def move_into(folder: Path, file: Path) -> Path:
 class Bridge:
     """Funções que a página pode chamar; só existem dentro da janela do programa."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, update: selfupdate.SelfUpdate | None = None) -> None:
         self._settings = settings
+        self._update = update
+        self._restart = False
         self._saved: dict[str, Path] = {}
         self._window = None
 
@@ -162,6 +165,48 @@ class Bridge:
             os.startfile(path.parent)
 
 
+    def new_version(self) -> str | None:
+        return self._update.check() if self._update else None
+
+    def update_state(self) -> dict:
+        return self._update.state if self._update else {"step": "idle", "progress": 0}
+
+    def install_update(self) -> dict:
+        if self._update is None:
+            return {"ok": False, "error": "Não há versão nova para instalar."}
+        if not is_writable(self._update.exe.parent):
+            os.startfile(selfupdate.DOWNLOAD_PAGE)
+            return {"ok": False, "error": "O Windows não deixa trocar o programa nesta pasta. Baixe a versão nova pela página que abriu."}
+        try:
+            self._update.install()
+        except selfupdate.UpdateError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._restart = True
+        # Depois de responder à página, que some junto com a janela.
+        threading.Timer(0.3, self._window.destroy).start()
+        return {"ok": True}
+
+
+def has_work() -> bool:
+    """Um download em andamento, ou pronto e ainda não guardado na pasta."""
+    from api import main
+
+    now = time.monotonic()
+    return any(
+        job.finished_at is None
+        or (job.status == "done" and now - job.finished_at < SAVING_S and job.file is not None and job.file.exists())
+        for job in list(main.jobs.values())
+    )
+
+
+def app_version() -> str:
+    """Vazia quando o .exe não foi gerado para publicar."""
+    try:
+        return (FROZEN_DIR / "versao.txt").read_text(encoding="utf-8").strip() if FROZEN else ""
+    except OSError:
+        return ""
+
+
 def setup_logging() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     path = DATA_DIR / "log.txt"
@@ -175,7 +220,8 @@ def setup_logging() -> None:
 
 
 class Program:
-    def __init__(self) -> None:
+    def __init__(self, update: selfupdate.SelfUpdate | None = None) -> None:
+        self.update = update
         self.server = None
         self.thread: threading.Thread | None = None
         self.tools: bundle.Tools | None = None
@@ -223,6 +269,8 @@ class Program:
         if self.tools:
             self.tools.remove_others()
             updater.update(self.tools.folder / "ytdlp", YTDLP_STORE)
+        if self.update:
+            self.update.clean_up()
 
     def boot(self, window) -> None:
         try:
@@ -245,8 +293,9 @@ class Program:
 
 def main() -> None:
     setup_logging()
-    program = Program()
-    bridge = Bridge(Settings(DATA_DIR / "config.json"))
+    update = selfupdate.SelfUpdate(Path(sys.executable), app_version(), has_work) if FROZEN else None
+    program = Program(update)
+    bridge = Bridge(Settings(DATA_DIR / "config.json"), update)
     message = "Preparando o primeiro uso…" if program.first_use else "Abrindo…"
     window = webview.create_window(
         "Easy Downloader", html=PAGE.format(message), js_api=bridge,
@@ -255,6 +304,15 @@ def main() -> None:
     bridge._window = window
     webview.start(program.boot, window, gui="edgechromium")
     program.stop()
+    if update:
+        with update.swapping:  # fechar a janela no meio da troca não pode deixar a pasta sem o programa
+            pass
+        if bridge._restart:
+            try:
+                selfupdate.relaunch(update.exe)
+            except OSError:
+                log.exception("Falha ao reabrir")
+                ctypes.windll.user32.MessageBoxW(None, "O programa foi atualizado. Abra-o de novo.", "Easy Downloader", 0x40)
     logging.shutdown()
     os._exit(0)
 

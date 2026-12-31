@@ -255,6 +255,32 @@ button:focus-visible, a:focus-visible { outline: 3px solid var(--cobalt); outlin
   cursor: pointer;
 }
 
+.update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1.25rem;
+  margin-bottom: 1.6rem;
+  padding: 0.7rem 1rem;
+  border-left: 6px solid var(--sun);
+  border-radius: 4px;
+  background: var(--label);
+}
+.update p { flex: 1 1 16rem; }
+.update-actions { display: flex; align-items: center; gap: 1.1rem; }
+#update-now {
+  padding: 0.45rem 1.1rem;
+  border: 2px solid var(--ink);
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+#update-now:hover { background: var(--fog); }
+
 .status { min-height: 6rem; padding-top: 1rem; }
 #message { font-weight: 700; }
 #message.error { color: var(--error); }
